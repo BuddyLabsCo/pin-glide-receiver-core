@@ -11,6 +11,7 @@ import {
   readdirSync,
   renameSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -79,6 +80,8 @@ const REQUIRED_SWIFT_MARKERS = [
   "open class Service",
   "ffi_receiver_core_ffi_uniffi_contract_version",
 ];
+
+const LLVM_BITCODE_READER_ERROR = /Unknown attribute kind/i;
 
 function compareByteOrder(left, right) {
   if (left < right) return -1;
@@ -640,13 +643,73 @@ function isForbiddenArchiveSymbol(rawSymbol) {
   return false;
 }
 
+function isRegularFile(filePath) {
+  try {
+    return statSync(filePath).isFile();
+  } catch {
+    return false;
+  }
+}
+
+export function resolveToolchainLlvmNm({
+  rootDir = DEFAULT_ROOT,
+  run = defaultRun,
+  env = process.env,
+} = {}) {
+  const runOptions = rootDir ? { cwd: resolve(rootDir), env } : { env };
+  let sysrootOutput;
+  let versionOutput;
+  try {
+    sysrootOutput = run("rustc", ["--print", "sysroot"], runOptions);
+    versionOutput = run("rustc", ["-vV"], runOptions);
+  } catch {
+    return null;
+  }
+
+  const sysroot = String(sysrootOutput ?? "").trim();
+  const hostMatch = /^host:[ \t]*(\S+)[ \t]*\r?$/m.exec(String(versionOutput ?? ""));
+  const host = hostMatch?.[1];
+  if (!sysroot || !host) {
+    return null;
+  }
+
+  const candidate = join(sysroot, "lib", "rustlib", host, "bin", "llvm-nm");
+  return isRegularFile(candidate) ? candidate : null;
+}
+
+function readArchiveDefinedSymbols(staticlibPath, { rootDir, run, env }) {
+  const llvmNmPath = resolveToolchainLlvmNm({ rootDir, run, env });
+  if (llvmNmPath) {
+    return run(
+      llvmNmPath,
+      ["--defined-only", "--extern-only", "--no-llvm-bc", staticlibPath],
+      { env },
+    );
+  }
+
+  try {
+    return run("nm", ["-gU", staticlibPath], { env });
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
+    if (LLVM_BITCODE_READER_ERROR.test(detail)) {
+      throw new Error(
+        `System \`nm -gU\` failed to parse embedded LLVM bitcode in ${staticlibPath}. Install the pinned Rust toolchain's llvm-tools component (\`rustup component add llvm-tools\`) and retry.\nOriginal error: ${detail}`,
+        { cause: error },
+      );
+    }
+    throw error;
+  }
+}
+
 export function verifySymbolAndBindingHygiene({
   staticlibPath,
   swiftSource,
   headerSource,
-  run,
+  run = defaultRun,
+  rootDir = DEFAULT_ROOT,
+  env = process.env,
 }) {
-  const nmOutput = run("nm", ["-gU", staticlibPath]);
+  const nmOutput = readArchiveDefinedSymbols(staticlibPath, { rootDir, run, env });
   const { rawSymbols, normalizedSymbols } = parseNmDefinedSymbols(nmOutput);
 
   for (const required of REQUIRED_UNIFFI_SYMBOLS) {
@@ -1176,7 +1239,9 @@ export function buildApple({
       staticlibPath,
       swiftSource,
       headerSource,
+      rootDir: resolvedRootDir,
       run,
+      env,
     });
 
     if (mode === "release") {

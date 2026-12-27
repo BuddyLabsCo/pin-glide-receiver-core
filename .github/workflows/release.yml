@@ -112,6 +112,7 @@ jobs:
           test -n "$TOOLCHAIN"
           rustup default "$TOOLCHAIN"
           rustup target add aarch64-apple-darwin
+          rustup component add llvm-tools
 
       - name: Build Apple Silicon XCFramework and verify Swift 6 smoke test
         id: build

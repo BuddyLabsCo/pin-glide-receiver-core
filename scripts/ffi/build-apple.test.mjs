@@ -25,6 +25,7 @@ import {
   parseMachoBuildVersions,
   readWorkspaceVersion,
   releaseArtifactFilenames,
+  resolveToolchainLlvmNm,
   runSwiftSmokeTest,
   verifyArm64Architecture,
   verifyLinkedBinaryMinos,
@@ -221,6 +222,9 @@ function createAppleStubRunner(
     lipoOutput = "arm64\n",
     otoolOutput = CLEAN_OTOOL_OUTPUT,
     nmOutput = CLEAN_NM_OUTPUT,
+    nmError = null,
+    rustcSysroot = "",
+    rustcHost = "aarch64-apple-darwin",
     vtoolOutput = CLEAN_VTOOL_OUTPUT,
     swiftContent = CLEAN_SWIFT_BINDINGS,
     headerContent = CLEAN_HEADER,
@@ -260,9 +264,25 @@ function createAppleStubRunner(
       return "";
     }
 
+    if (command === "rustc" && args[0] === "--print" && args[1] === "sysroot") {
+      return rustcSysroot ? `${rustcSysroot}\n` : "";
+    }
+    if (command === "rustc" && args[0] === "-vV") {
+      return [
+        "rustc 1.99.1 (58cf8f9c3 2026-10-13)",
+        "binary: rustc",
+        `host: ${rustcHost}`,
+        "release: 1.99.1",
+        "LLVM version: 23.1.1",
+      ].join("\n");
+    }
+
     if (command === "lipo") return lipoOutput;
     if (command === "otool") return otoolOutput;
-    if (command === "nm") return nmOutput;
+    if (command === "nm" || command.endsWith("/llvm-nm") || command.endsWith("\\llvm-nm")) {
+      if (nmError) throw nmError;
+      return nmOutput;
+    }
     if (command === "vtool") return vtoolOutput;
 
     if (command === "xcodebuild") {
@@ -615,10 +635,17 @@ test("createDeterministicTarGz sorts multi-file entries deterministically, match
 
 test("buildApple --release passes contracted args, normalizes staticlib modulemap, handles relative rootDir and CARGO_TARGET_DIR, and runs smoke test", () => {
   const rootDir = mkdtempSync(join(tmpdir(), "apple-release-"));
+  const sysrootDir = mkdtempSync(join(tmpdir(), "apple-sysroot-"));
   const githubOutput = join(rootDir, "github-output.txt");
   try {
     createWorkspaceFixture(rootDir, "0.3.1");
-    const { calls, observations, run } = createAppleStubRunner(rootDir);
+    const fakeLlvmNm = join(sysrootDir, "lib", "rustlib", "aarch64-apple-darwin", "bin", "llvm-nm");
+    writeFixtureFile(sysrootDir, "lib/rustlib/aarch64-apple-darwin/bin/llvm-nm", "#!/bin/sh\n", {
+      mode: 0o755,
+    });
+    const { calls, observations, run } = createAppleStubRunner(rootDir, {
+      rustcSysroot: sysrootDir,
+    });
 
     // Exercise relative rootDir without outDir + custom relative CARGO_TARGET_DIR.
     const relRoot = relative(process.cwd(), rootDir) || ".";
@@ -630,6 +657,27 @@ test("buildApple --release passes contracted args, normalizes staticlib modulema
       run,
       env: { PATH: process.env.PATH ?? "", CARGO_TARGET_DIR: "custom-target" },
     });
+
+    const expectedStaticlibPath = join(
+      rootDir,
+      "custom-target",
+      "aarch64-apple-darwin",
+      "release",
+      "libreceiver_core_ffi.a",
+    );
+    const llvmNmCall = calls.find((c) => c.command === fakeLlvmNm);
+    assert.ok(llvmNmCall, "buildApple --release should use toolchain llvm-nm when installed");
+    assert.deepEqual(llvmNmCall.args, [
+      "--defined-only",
+      "--extern-only",
+      "--no-llvm-bc",
+      expectedStaticlibPath,
+    ]);
+    assert.equal(
+      calls.some((c) => c.command === "nm"),
+      false,
+      "buildApple --release should not invoke system nm when toolchain llvm-nm is present",
+    );
 
     assert.equal(result.version, "0.3.1");
     assert.equal(result.target, "aarch64-apple-darwin");
@@ -760,6 +808,7 @@ test("buildApple --release passes contracted args, normalizes staticlib modulema
     assert.match(ghOut, /^swift_sha256=[0-9a-f]{64}$/m);
   } finally {
     rmSync(rootDir, { recursive: true, force: true });
+    rmSync(sysrootDir, { recursive: true, force: true });
   }
 });
 
@@ -989,6 +1038,199 @@ test("architecture, minos 14.0, and symbol/binding hygiene checks fail loudly on
       }),
     /Forbidden API pattern.*C FFI header/,
   );
+});
+
+test("resolveToolchainLlvmNm and verifySymbolAndBindingHygiene prefer toolchain llvm-nm --no-llvm-bc and fall back cleanly to nm -gU", () => {
+  const rootDir = mkdtempSync(join(tmpdir(), "apple-llvm-nm-root-"));
+  const sysrootWithTools = mkdtempSync(join(tmpdir(), "apple-sysroot-with-tools-"));
+  const sysrootWithoutTools = mkdtempSync(join(tmpdir(), "apple-sysroot-no-tools-"));
+  try {
+    const expectedLlvmNm = join(
+      sysrootWithTools,
+      "lib",
+      "rustlib",
+      "aarch64-apple-darwin",
+      "bin",
+      "llvm-nm",
+    );
+    writeFixtureFile(
+      sysrootWithTools,
+      "lib/rustlib/aarch64-apple-darwin/bin/llvm-nm",
+      "#!/bin/sh\n",
+      { mode: 0o755 },
+    );
+
+    const rustcVersionOutput = [
+      "rustc 1.99.1 (58cf8f9c3 2026-10-13)",
+      "binary: rustc",
+      "commit-hash: 58cf8f9c35b355199727627d07ae34a4e2846d67",
+      "commit-date: 2026-10-13",
+      "host: aarch64-apple-darwin",
+      "release: 1.99.1",
+      "LLVM version: 23.1.1",
+    ].join("\n");
+
+    // 1. Toolchain llvm-nm present -> resolved from rustc --print sysroot + rustc -vV and invoked with --no-llvm-bc.
+    const env = { PATH: "/usr/bin:/bin", RUSTUP_TOOLCHAIN: "1.99.1" };
+    const llvmNmCalls = [];
+    const runWithLlvmNm = (command, args, options = {}) => {
+      llvmNmCalls.push({ command, args: [...args], cwd: options.cwd, env: options.env });
+      if (command === "rustc" && args[0] === "--print" && args[1] === "sysroot") {
+        return `${sysrootWithTools}\n`;
+      }
+      if (command === "rustc" && args[0] === "-vV") {
+        return `${rustcVersionOutput}\r\n`;
+      }
+      if (command === expectedLlvmNm) {
+        return CLEAN_NM_OUTPUT;
+      }
+      throw new Error(`Unexpected command: ${command} ${args.join(" ")}`);
+    };
+
+    assert.equal(resolveToolchainLlvmNm({ rootDir, run: runWithLlvmNm, env }), expectedLlvmNm);
+    assert.deepEqual(
+      llvmNmCalls.map((c) => [c.command, c.args, c.cwd]),
+      [
+        ["rustc", ["--print", "sysroot"], rootDir],
+        ["rustc", ["-vV"], rootDir],
+      ],
+    );
+    assert.equal(llvmNmCalls[0].env, env);
+
+    llvmNmCalls.length = 0;
+    const hygieneWithLlvmNm = verifySymbolAndBindingHygiene({
+      staticlibPath: "/tmp/libreceiver_core_ffi.a",
+      swiftSource: CLEAN_SWIFT_BINDINGS,
+      headerSource: CLEAN_HEADER,
+      rootDir,
+      run: runWithLlvmNm,
+      env,
+    });
+    assert.equal(hygieneWithLlvmNm.symbolCount, EXPECTED_UNIFFI_SYMBOLS.length + 1);
+    assert.deepEqual(llvmNmCalls.at(-1), {
+      command: expectedLlvmNm,
+      args: ["--defined-only", "--extern-only", "--no-llvm-bc", "/tmp/libreceiver_core_ffi.a"],
+      cwd: undefined,
+      env,
+    });
+
+    // 2. Toolchain llvm-nm absent -> resolveToolchainLlvmNm returns null and falls back to nm -gU.
+    const fallbackCalls = [];
+    const runWithoutLlvmNm = (command, args, options = {}) => {
+      fallbackCalls.push({ command, args: [...args], cwd: options.cwd, env: options.env });
+      if (command === "rustc" && args[0] === "--print" && args[1] === "sysroot") {
+        return `${sysrootWithoutTools}\n`;
+      }
+      if (command === "rustc" && args[0] === "-vV") {
+        return rustcVersionOutput;
+      }
+      if (command === "nm") {
+        return CLEAN_NM_OUTPUT;
+      }
+      throw new Error(`Unexpected command: ${command} ${args.join(" ")}`);
+    };
+
+    assert.equal(resolveToolchainLlvmNm({ rootDir, run: runWithoutLlvmNm, env }), null);
+    fallbackCalls.length = 0;
+    verifySymbolAndBindingHygiene({
+      staticlibPath: "/tmp/libreceiver_core_ffi.a",
+      swiftSource: CLEAN_SWIFT_BINDINGS,
+      headerSource: CLEAN_HEADER,
+      rootDir,
+      run: runWithoutLlvmNm,
+      env,
+    });
+    assert.deepEqual(fallbackCalls.at(-1), {
+      command: "nm",
+      args: ["-gU", "/tmp/libreceiver_core_ffi.a"],
+      cwd: undefined,
+      env,
+    });
+
+    // 3. Fallback nm -gU fails with Apple LLVM Unknown attribute kind -> actionable hint to install llvm-tools.
+    const bitcodeError = new Error(
+      "nm -gU /tmp/libreceiver_core_ffi.a failed (1): /Applications/Xcode_16.4.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/nm: error: /tmp/libreceiver_core_ffi.a(std-c8df3f17af30326b.std.9bc579fd67db55b0-cgu.0.rcgu.o): Unknown attribute kind (102) (Producer: 'LLVM23.1.1-rust-1.99.1-stable' Reader: 'LLVM APPLE_1_1700.0.13.5_0')",
+    );
+    assert.throws(
+      () =>
+        verifySymbolAndBindingHygiene({
+          staticlibPath: "/tmp/libreceiver_core_ffi.a",
+          swiftSource: CLEAN_SWIFT_BINDINGS,
+          headerSource: CLEAN_HEADER,
+          rootDir,
+          run: (command, args) => {
+            if (command === "rustc" && args[0] === "--print" && args[1] === "sysroot") {
+              return `${sysrootWithoutTools}\n`;
+            }
+            if (command === "rustc" && args[0] === "-vV") {
+              return rustcVersionOutput;
+            }
+            if (command === "nm") {
+              throw bitcodeError;
+            }
+            throw new Error(`Unexpected command: ${command}`);
+          },
+        }),
+      (error) => {
+        assert.match(error.message, /rustup component add llvm-tools/);
+        assert.match(error.message, /Unknown attribute kind \(102\)/);
+        assert.equal(error.cause, bitcodeError);
+        return true;
+      },
+    );
+
+    // 4. Fallback nm -gU fails with an unrelated error -> rethrown unchanged without misleading llvm-tools hint.
+    assert.throws(
+      () =>
+        verifySymbolAndBindingHygiene({
+          staticlibPath: "/tmp/missing.a",
+          swiftSource: CLEAN_SWIFT_BINDINGS,
+          headerSource: CLEAN_HEADER,
+          rootDir,
+          run: (command) => {
+            if (command === "rustc") throw new Error("rustc unavailable");
+            if (command === "nm") throw new Error("nm -gU /tmp/missing.a failed (1): No such file or directory");
+            throw new Error(`Unexpected command: ${command}`);
+          },
+        }),
+      (error) => {
+        assert.match(error.message, /No such file or directory/);
+        assert.doesNotMatch(error.message, /rustup component add llvm-tools/);
+        return true;
+      },
+    );
+
+    // 5. Toolchain llvm-nm present and fails -> surfaces error directly without falling back to nm -gU.
+    const llvmNmFailCalls = [];
+    assert.throws(
+      () =>
+        verifySymbolAndBindingHygiene({
+          staticlibPath: "/tmp/corrupt.a",
+          swiftSource: CLEAN_SWIFT_BINDINGS,
+          headerSource: CLEAN_HEADER,
+          rootDir,
+          run: (command, args) => {
+            llvmNmFailCalls.push(command);
+            if (command === "rustc" && args[0] === "--print" && args[1] === "sysroot") {
+              return `${sysrootWithTools}\n`;
+            }
+            if (command === "rustc" && args[0] === "-vV") {
+              return rustcVersionOutput;
+            }
+            if (command === expectedLlvmNm) {
+              throw new Error(`${expectedLlvmNm} failed (1): truncated archive`);
+            }
+            throw new Error(`Unexpected command: ${command}`);
+          },
+        }),
+      /truncated archive/,
+    );
+    assert.equal(llvmNmFailCalls.includes("nm"), false);
+  } finally {
+    rmSync(rootDir, { recursive: true, force: true });
+    rmSync(sysrootWithTools, { recursive: true, force: true });
+    rmSync(sysrootWithoutTools, { recursive: true, force: true });
+  }
 });
 
 test("buildApple fails loudly before packaging when hygiene or minos checks fail and cleans staging dir", () => {

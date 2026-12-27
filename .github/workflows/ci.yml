@@ -238,6 +238,7 @@ jobs:
           test -n "$TOOLCHAIN"
           rustup default "$TOOLCHAIN"
           rustup target add aarch64-apple-darwin
+          rustup component add llvm-tools
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2

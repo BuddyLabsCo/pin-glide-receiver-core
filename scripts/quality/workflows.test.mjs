@@ -671,7 +671,25 @@ test(".github/workflows/ci.yml enforces triggers, permissions, concurrency, fork
   // macOS Apple Silicon FFI
   const macosJob = jobs.get("macos_apple_silicon_ffi");
   assert.match(macosJob, /runs-on:\s*macos-15/);
+  const macosToolchainStep = extractJobSteps(macosJob).find((s) =>
+    s.includes("Ensure pinned Rust toolchain and Apple Silicon target"),
+  );
+  assert.ok(
+    macosToolchainStep,
+    "macos_apple_silicon_ffi must configure the pinned Rust toolchain and Apple Silicon target",
+  );
+  assert.match(macosToolchainStep, /rustup target add aarch64-apple-darwin/);
+  assert.match(macosToolchainStep, /rustup component add llvm-tools/);
   assert.match(macosJob, /node scripts\/ffi\/build-apple\.mjs --release --smoke-test/);
+
+  // Non-macOS jobs stay minimal and do not download llvm-tools.
+  for (const nonMacosJobId of ["quality_parity", "linux_core_ffi", "windows_msvc"]) {
+    assert.doesNotMatch(
+      jobs.get(nonMacosJobId),
+      /llvm-tools/,
+      `ci.yml job "${nonMacosJobId}" should not install llvm-tools`,
+    );
+  }
 
   // Release Metadata
   const metadataJob = jobs.get("release_metadata");
@@ -891,7 +909,23 @@ test(".github/workflows/release.yml enforces zero cache, scoped GITHUB_TOKEN onl
   assert.match(macosJob, /runs-on:\s*macos-15/);
   assert.match(extractJobField(macosJob, "permissions"), /contents:\s*read/);
   assert.doesNotMatch(extractJobField(macosJob, "permissions"), /write/);
+  const macosToolchainStep = extractJobSteps(macosJob).find((s) =>
+    s.includes("Ensure pinned Rust toolchain and Apple Silicon target"),
+  );
+  assert.ok(
+    macosToolchainStep,
+    "build-macos-ffi must configure the pinned Rust toolchain and Apple Silicon target",
+  );
+  assert.match(macosToolchainStep, /rustup target add aarch64-apple-darwin/);
+  assert.match(macosToolchainStep, /rustup component add llvm-tools/);
   assert.match(macosJob, /node scripts\/ffi\/build-apple\.mjs --release --smoke-test/);
+  for (const nonMacosJobId of ["build-source", "verify-windows"]) {
+    assert.doesNotMatch(
+      jobs.get(nonMacosJobId),
+      /llvm-tools/,
+      `release.yml job "${nonMacosJobId}" should not install llvm-tools`,
+    );
+  }
   const macosUpload = extractJobSteps(macosJob).find((s) =>
     s.includes("actions/upload-artifact@v4"),
   );
