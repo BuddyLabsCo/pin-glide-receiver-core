@@ -22,7 +22,17 @@ pub struct Arrival {
 }
 
 impl Arrival {
+    #[cfg(any(test, feature = "test-support"))]
     pub fn capture(unlocked_epoch: Option<u64>) -> Self {
+        Self::capture_inner(unlocked_epoch)
+    }
+
+    #[cfg(not(any(test, feature = "test-support")))]
+    pub(crate) fn capture(unlocked_epoch: Option<u64>) -> Self {
+        Self::capture_inner(unlocked_epoch)
+    }
+
+    fn capture_inner(unlocked_epoch: Option<u64>) -> Self {
         static ORDER: AtomicU64 = AtomicU64::new(0);
         Self {
             time: SystemTime::now(),
@@ -77,7 +87,17 @@ pub struct PopupUpdate {
 }
 
 impl PopupUpdate {
+    #[cfg(any(test, feature = "test-support"))]
     pub fn new(source: PopupSource, state: ExtractionState) -> Self {
+        Self::new_inner(source, state)
+    }
+
+    #[cfg(not(any(test, feature = "test-support")))]
+    pub(crate) fn new(source: PopupSource, state: ExtractionState) -> Self {
+        Self::new_inner(source, state)
+    }
+
+    fn new_inner(source: PopupSource, state: ExtractionState) -> Self {
         Self {
             source,
             state,
@@ -136,7 +156,19 @@ impl PopupSource {
 }
 
 impl Original {
+    #[cfg(any(test, feature = "test-support"))]
+    #[allow(clippy::wrong_self_convention)]
     pub fn from_sender(self, sender_name: String, inbox: &Arc<Mutex<Inbox>>) -> ReceivedSms {
+        self.into_received_sms(sender_name, inbox)
+    }
+
+    #[cfg(not(any(test, feature = "test-support")))]
+    #[allow(clippy::wrong_self_convention)]
+    pub(crate) fn from_sender(self, sender_name: String, inbox: &Arc<Mutex<Inbox>>) -> ReceivedSms {
+        self.into_received_sms(sender_name, inbox)
+    }
+
+    fn into_received_sms(self, sender_name: String, inbox: &Arc<Mutex<Inbox>>) -> ReceivedSms {
         let source = PopupSource {
             order: self.arrival.order,
             pairing_id: self.pairing_id.clone(),
@@ -207,6 +239,7 @@ enum Plaintext {
 }
 
 impl Inbox {
+    #[cfg(any(test, feature = "test-support"))]
     pub fn receive(
         &mut self,
         arrival: Arrival,
