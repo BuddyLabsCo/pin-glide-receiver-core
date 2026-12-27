@@ -24,7 +24,8 @@ Verify downloaded release assets before consumption:
 
 ```bash
 sha256sum -c SHA256SUMS.txt
-gh attestation verify receiver-core-source-vX.Y.Z.tar.gz -R BuddyLabsCo/pin-glide-receiver-core
+gh release verify vX.Y.Z -R BuddyLabsCo/pin-glide-receiver-core
+gh release verify-asset vX.Y.Z receiver-core-source-vX.Y.Z.tar.gz -R BuddyLabsCo/pin-glide-receiver-core
 ```
 
 UniFFI consumers must pair generated bindings and prebuilt binaries from the exact same `vX.Y.Z` tag.
