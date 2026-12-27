@@ -16,6 +16,16 @@ Use the gh CLI from this repository; it infers the repository from the remote.
 For multiline content, save the exact text to a temporary file and use --body-file.
 Match existing tracker content language. If no items exist, ask before the first write.
 
+## Pull requests
+
+- **Title** — follows the Conventional Commits spec in the form
+  `<type>: [issue-<issue-number>] <subject>`, for example `fix: [issue-42] correct retry backoff`.
+- **Description** — must end with `Closes #<issue-number>`
+
+Exception: automated `auto-release` proposals have no originating issue; their
+title uses `chore: propose release v<version>` and their description omits an
+issue-closing reference.
+
 ## Pull requests as a triage surface
 
 **PRs as a request surface: no.**
