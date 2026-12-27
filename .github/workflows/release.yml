@@ -1,0 +1,270 @@
+name: Release
+
+on:
+  push:
+    branches:
+      - main
+
+permissions: {}
+
+jobs:
+  authorize:
+    name: Authorize Release
+    if: ${{ !github.event.deleted }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      pull-requests: read
+      actions: read
+    outputs:
+      eligible: ${{ steps.eligibility.outputs.eligible }}
+      commit: ${{ steps.eligibility.outputs.commit }}
+      version: ${{ steps.eligibility.outputs.version }}
+      tag: ${{ steps.eligibility.outputs.tag }}
+      plan: ${{ steps.prepare.outputs.plan }}
+    steps:
+      - name: Checkout pushed commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24.18.0"
+
+      - name: Verify Release Proposal merge eligibility
+        id: eligibility
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/release/release-eligibility.mjs
+
+      - name: Inspect release publication plan
+        id: prepare
+        if: ${{ steps.eligibility.outputs.eligible == 'true' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          AUTHORIZED_COMMIT: ${{ steps.eligibility.outputs.commit }}
+        run: node scripts/release/release-publication.mjs prepare
+
+  build-source:
+    name: Build Core Source Bundle
+    needs: [authorize]
+    if: ${{ needs.authorize.outputs.eligible == 'true' && needs.authorize.outputs.plan == 'build' }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout authorized commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.authorize.outputs.commit }}
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24.18.0"
+
+      - name: Ensure pinned Rust toolchain
+        run: |
+          TOOLCHAIN=$(rustup show active-toolchain | awk '{print $1}')
+          rustup default "$TOOLCHAIN"
+
+      - name: Pack and verify deterministic Core Source Bundle
+        id: pack
+        run: node scripts/release/source-bundle.mjs pack --out-dir target/release --verify --test --github-output "$GITHUB_OUTPUT"
+
+      - name: Upload Core Source Bundle candidate
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-candidate-source
+          path: ${{ steps.pack.outputs.path }}
+          if-no-files-found: error
+
+  build-macos-ffi:
+    name: Build macOS Apple Silicon FFI
+    needs: [authorize]
+    if: ${{ needs.authorize.outputs.eligible == 'true' && needs.authorize.outputs.plan == 'build' }}
+    runs-on: macos-15
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout authorized commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.authorize.outputs.commit }}
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24.18.0"
+
+      - name: Ensure pinned Rust toolchain and Apple Silicon target
+        run: |
+          TOOLCHAIN=$(rustup show active-toolchain | awk '{print $1}')
+          rustup default "$TOOLCHAIN"
+          rustup target add aarch64-apple-darwin
+
+      - name: Build Apple Silicon XCFramework and verify Swift 6 smoke test
+        id: build
+        run: node scripts/ffi/build-apple.mjs --release --smoke-test --out-dir target/release --github-output "$GITHUB_OUTPUT"
+
+      - name: Upload Apple Silicon FFI candidates
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-candidate-macos-ffi
+          path: |
+            ${{ steps.build.outputs.xcframework_path }}
+            ${{ steps.build.outputs.swift_path }}
+          if-no-files-found: error
+
+  verify-windows:
+    name: Verify Windows MSVC Source Bundle
+    needs: [authorize, build-source]
+    if: ${{ needs.authorize.outputs.eligible == 'true' && needs.authorize.outputs.plan == 'build' }}
+    runs-on: windows-2025
+    permissions:
+      contents: read
+    env:
+      AWS_LC_SYS_PREBUILT_NASM: "1"
+    steps:
+      - name: Checkout authorized commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.authorize.outputs.commit }}
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24.18.0"
+
+      - name: Ensure pinned Rust toolchain
+        shell: pwsh
+        run: |
+          $toolchain = (rustup show active-toolchain).Split(' ')[0]
+          rustup default $toolchain
+
+      - name: Download Core Source Bundle candidate
+        uses: actions/download-artifact@v4
+        with:
+          name: release-candidate-source
+          path: target/release-candidate-source
+
+      - name: Unpack and verify Core Source Bundle on Windows MSVC
+        shell: pwsh
+        env:
+          RELEASE_VERSION: ${{ needs.authorize.outputs.version }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $archive = Join-Path (Resolve-Path "target/release-candidate-source").Path "receiver-core-source-v$env:RELEASE_VERSION.tar.gz"
+          if (-not (Test-Path $archive)) {
+            throw "Missing candidate Core Source Bundle: $archive"
+          }
+          $extractDir = Join-Path $env:RUNNER_TEMP "windows-verify-source"
+          if (Test-Path $extractDir) { Remove-Item -Recurse -Force $extractDir }
+          New-Item -ItemType Directory -Path $extractDir | Out-Null
+          tar -xzf $archive -C $extractDir
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          Push-Location $extractDir
+          try {
+            cargo test --locked -p receiver-core --target x86_64-pc-windows-msvc --features test-support
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            cargo test --locked -p receiver-core --target x86_64-pc-windows-msvc --features development-transport
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $env:RUSTFLAGS = "-C target-feature=+crt-static"
+            cargo build --locked --release -p receiver-core --target x86_64-pc-windows-msvc
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+            Pop-Location
+          }
+
+      - name: Record Windows verification receipt
+        shell: pwsh
+        env:
+          RELEASE_VERSION: ${{ needs.authorize.outputs.version }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          node scripts/release/release-publication.mjs record-windows-verification `
+            --source "target/release-candidate-source/receiver-core-source-v$env:RELEASE_VERSION.tar.gz" `
+            --output "target/release-verification-windows/windows-verification.json"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Upload Windows verification receipt
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-verification-windows
+          path: target/release-verification-windows/windows-verification.json
+          if-no-files-found: error
+
+  publish:
+    name: Publish Immutable Release
+    needs:
+      - authorize
+      - build-source
+      - build-macos-ffi
+      - verify-windows
+    if: >-
+      always() &&
+      !cancelled() &&
+      needs.authorize.result == 'success' &&
+      needs.authorize.outputs.eligible == 'true' && (
+        (needs.authorize.outputs.plan == 'build' &&
+          needs.build-source.result == 'success' &&
+          needs.build-macos-ffi.result == 'success' &&
+          needs.verify-windows.result == 'success') ||
+        (needs.authorize.outputs.plan == 'publish' &&
+          needs.build-source.result == 'skipped' &&
+          needs.build-macos-ffi.result == 'skipped' &&
+          needs.verify-windows.result == 'skipped')
+      )
+    runs-on: ubuntu-24.04
+    concurrency:
+      group: release
+      cancel-in-progress: false
+      queue: max
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - name: Checkout authorized commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.authorize.outputs.commit }}
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24.18.0"
+
+      - name: Download Core Source Bundle candidate
+        if: ${{ needs.authorize.outputs.plan == 'build' }}
+        uses: actions/download-artifact@v4
+        with:
+          name: release-candidate-source
+          path: target/release-candidates
+
+      - name: Download Apple Silicon FFI candidates
+        if: ${{ needs.authorize.outputs.plan == 'build' }}
+        uses: actions/download-artifact@v4
+        with:
+          name: release-candidate-macos-ffi
+          path: target/release-candidates
+
+      - name: Download Windows verification receipt
+        if: ${{ needs.authorize.outputs.plan == 'build' }}
+        uses: actions/download-artifact@v4
+        with:
+          name: release-verification-windows
+          path: target/release-candidates
+
+      - name: Publish immutable GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          AUTHORIZED_COMMIT: ${{ needs.authorize.outputs.commit }}
+        run: node scripts/release/release-publication.mjs publish --dir target/release-candidates

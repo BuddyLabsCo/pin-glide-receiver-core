@@ -1,0 +1,285 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  quality_parity:
+    name: Quality & Parity
+    if: >-
+      !(github.event_name == 'pull_request' &&
+        github.event.pull_request.head.repo.full_name == github.repository &&
+        github.head_ref == 'auto-release' &&
+        github.base_ref == 'main')
+    runs-on: ubuntu-24.04
+    outputs:
+      contracts: ${{ steps.changes.outputs.contracts }}
+      advisories: ${{ steps.changes.outputs.advisories }}
+      release: ${{ steps.changes.outputs.release }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24.18.0"
+
+      - name: Classify changed paths
+        id: changes
+        env:
+          CHANGE_BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
+          CHANGE_HEAD: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.event.after }}
+        run: node scripts/quality/changes.mjs --base "$CHANGE_BASE" --head "$CHANGE_HEAD" --github-output "$GITHUB_OUTPUT"
+
+      - name: Ensure pinned Rust toolchain
+        run: |
+          TOOLCHAIN=$(rustup show active-toolchain | awk '{print $1}')
+          rustup default "$TOOLCHAIN"
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run Node script and workflow tests
+        run: node --test scripts/quality/*.test.mjs scripts/ffi/*.test.mjs scripts/release/*.test.mjs
+
+      - name: Verify lockstep workspace version
+        run: node scripts/release/auto-release-pr.mjs check-version
+
+      - name: Run source quality checks
+        run: node scripts/quality/check.mjs source
+
+      - name: Run dependency boundary checks
+        run: node scripts/quality/check.mjs dependencies
+
+      - name: Install pinned nightly toolchain for rustdoc JSON parity
+        run: node scripts/quality/install-tools.mjs nightly
+
+      - name: Run bidirectional Rust-to-FFI API parity check
+        run: node scripts/quality/check.mjs parity
+
+      - name: Run RustSec advisory check
+        if: >-
+          steps.changes.outputs.advisories == 'true' ||
+          github.event_name == 'push' ||
+          github.event_name == 'workflow_dispatch'
+        run: |
+          node scripts/quality/install-tools.mjs cargo-deny
+          node scripts/quality/check.mjs advisories
+
+  linux_core_ffi:
+    name: Linux Core & FFI
+    if: >-
+      !(github.event_name == 'pull_request' &&
+        github.event.pull_request.head.repo.full_name == github.repository &&
+        github.head_ref == 'auto-release' &&
+        github.base_ref == 'main')
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24.18.0"
+
+      - name: Ensure pinned Rust toolchain
+        run: |
+          TOOLCHAIN=$(rustup show active-toolchain | awk '{print $1}')
+          rustup default "$TOOLCHAIN"
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run workspace Clippy lints
+        run: node scripts/quality/check.mjs lint
+
+      - name: Test receiver-core (default features)
+        run: cargo test --locked -p receiver-core
+
+      - name: Test receiver-core (test-support feature)
+        run: cargo test --locked -p receiver-core --features test-support
+
+      - name: Test receiver-core (development-transport feature)
+        run: cargo test --locked -p receiver-core --features development-transport
+
+      - name: Test receiver-core-ffi (default features)
+        run: cargo test --locked -p receiver-core-ffi
+
+      - name: Dry-run Core Source Bundle pack and unpacked cargo check
+        run: node scripts/release/source-bundle.mjs pack --out-dir target/source-bundle-dry-run --verify
+
+  service_contracts:
+    name: Service Contracts
+    needs: [quality_parity]
+    if: >-
+      !cancelled() && (
+        github.event_name == 'workflow_dispatch' ||
+        (
+          (github.event_name == 'push' ||
+            (github.event_name == 'pull_request' &&
+              !(github.event.pull_request.head.repo.full_name == github.repository &&
+                github.head_ref == 'auto-release' &&
+                github.base_ref == 'main'))) &&
+          needs.quality_parity.result != 'cancelled' &&
+          needs.quality_parity.outputs.contracts == 'true'
+        )
+      )
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Java 21 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24.18.0"
+          cache: npm
+          cache-dependency-path: scripts/contracts/package-lock.json
+
+      - name: Verify Service Contracts
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          npm ci --prefix scripts/contracts --ignore-scripts
+          node scripts/contracts/generate.mjs --check
+
+  windows_msvc:
+    name: Windows MSVC
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'pull_request' &&
+        github.event.pull_request.head.repo.full_name == github.repository &&
+        github.head_ref == 'auto-release' &&
+        github.base_ref == 'main')
+    runs-on: windows-2025
+    env:
+      AWS_LC_SYS_PREBUILT_NASM: "1"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Ensure pinned Rust toolchain
+        shell: pwsh
+        run: |
+          $toolchain = (rustup show active-toolchain).Split(' ')[0]
+          rustup default $toolchain
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Test receiver-core on Windows MSVC (test-support)
+        shell: pwsh
+        run: cargo test --locked -p receiver-core --target x86_64-pc-windows-msvc --features test-support
+
+      - name: Test receiver-core on Windows MSVC (development-transport)
+        shell: pwsh
+        run: cargo test --locked -p receiver-core --target x86_64-pc-windows-msvc --features development-transport
+
+      - name: Verify +crt-static Release build on Windows MSVC
+        shell: pwsh
+        env:
+          RUSTFLAGS: -C target-feature=+crt-static
+        run: cargo build --locked --release -p receiver-core --target x86_64-pc-windows-msvc
+
+  macos_apple_silicon_ffi:
+    name: macOS Apple Silicon FFI
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'pull_request' &&
+        github.event.pull_request.head.repo.full_name == github.repository &&
+        github.head_ref == 'auto-release' &&
+        github.base_ref == 'main')
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24.18.0"
+
+      - name: Ensure pinned Rust toolchain and Apple Silicon target
+        run: |
+          TOOLCHAIN=$(rustup show active-toolchain | awk '{print $1}')
+          rustup default "$TOOLCHAIN"
+          rustup target add aarch64-apple-darwin
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build Apple Silicon XCFramework, verify symbol hygiene, and run Swift 6 smoke test
+        run: node scripts/ffi/build-apple.mjs --release --smoke-test
+
+  release_metadata:
+    name: Release Metadata
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.head_ref == 'auto-release' &&
+      github.base_ref == 'main'
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24.18.0"
+
+      - name: Verify lockstep release version and CHANGELOG section
+        run: node scripts/release/auto-release-pr.mjs check-release-metadata
+
+  ci-gate:
+    name: CI
+    if: always()
+    needs:
+      - quality_parity
+      - linux_core_ffi
+      - service_contracts
+      - windows_msvc
+      - macos_apple_silicon_ffi
+      - release_metadata
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24.18.0"
+
+      - name: Evaluate CI gate
+        env:
+          CI_EVENT_NAME: ${{ github.event_name }}
+          CI_REPOSITORY: ${{ github.repository }}
+          CI_REF: ${{ github.ref }}
+          CI_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          CI_HEAD_REF: ${{ github.head_ref }}
+          CI_BASE_REF: ${{ github.base_ref }}
+          CI_CONTRACTS_CHANGED: ${{ needs.quality_parity.outputs.contracts }}
+          CI_JOBS_JSON: ${{ toJSON(needs) }}
+        run: node scripts/quality/ci-gate.mjs
