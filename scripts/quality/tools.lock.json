@@ -1,0 +1,41 @@
+{
+  "cargoDeny": {
+    "version": "0.22.3",
+    "repository": "EmbarkStudios/cargo-deny",
+    "tag": "0.22.3",
+    "targets": {
+      "linux-x64": {
+        "platform": "linux",
+        "arch": "x64",
+        "triple": "x86_64-unknown-linux-musl",
+        "asset": "cargo-deny-0.22.3-x86_64-unknown-linux-musl.tar.gz",
+        "url": "https://github.com/EmbarkStudios/cargo-deny/releases/download/0.22.3/cargo-deny-0.22.3-x86_64-unknown-linux-musl.tar.gz",
+        "executable": "cargo-deny",
+        "sha256": "f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c"
+      },
+      "win32-x64": {
+        "platform": "win32",
+        "arch": "x64",
+        "triple": "x86_64-pc-windows-msvc",
+        "asset": "cargo-deny-0.22.3-x86_64-pc-windows-msvc.tar.gz",
+        "url": "https://github.com/EmbarkStudios/cargo-deny/releases/download/0.22.3/cargo-deny-0.22.3-x86_64-pc-windows-msvc.tar.gz",
+        "executable": "cargo-deny.exe",
+        "sha256": "244ce1116e926a0c16dec32fffcaac92f6580c14768c8609c3be6861291d724c"
+      },
+      "darwin-arm64": {
+        "platform": "darwin",
+        "arch": "arm64",
+        "triple": "aarch64-apple-darwin",
+        "asset": "cargo-deny-0.22.3-aarch64-apple-darwin.tar.gz",
+        "url": "https://github.com/EmbarkStudios/cargo-deny/releases/download/0.22.3/cargo-deny-0.22.3-aarch64-apple-darwin.tar.gz",
+        "executable": "cargo-deny",
+        "sha256": "be9bf38764d7b87998a27cd1897e507161bd6ac18fca12609cb292b6853ba4c9"
+      }
+    }
+  },
+  "rustdocNightly": {
+    "toolchain": "nightly-2026-12-27",
+    "date": "2026-12-27",
+    "profile": "minimal"
+  }
+}
