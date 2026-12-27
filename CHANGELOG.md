@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.1
+
+- docs: [issue-18] use gh release verify commands in README (#19)
+
 ## 0.1.0
 
 - fix: [issue-16] use toolchain llvm-nm --no-llvm-bc for macOS symbol hygiene (#17)
