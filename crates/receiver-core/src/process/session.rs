@@ -16,6 +16,7 @@ impl<F: Fn() -> Option<u64> + Send + Sync> SessionStateProvider for F {
 #[derive(Default)]
 pub(super) struct Session {
     generation: u64,
+    transition: u64,
     pending: usize,
     pending_revision: u64,
     locked: bool,
@@ -27,6 +28,7 @@ impl Session {
         if self.locked {
             return false;
         }
+        self.transition = self.transition.wrapping_add(1);
         self.reset_pending();
         self.locked = true;
         true
@@ -38,6 +40,9 @@ impl Session {
     }
 
     pub(super) fn unlock(&mut self, epoch: u64) {
+        if self.locked || self.epoch != Some(epoch) {
+            self.transition = self.transition.wrapping_add(1);
+        }
         self.locked = false;
         self.epoch = Some(epoch);
     }
@@ -102,15 +107,38 @@ impl Commands {
 
     pub(crate) fn capture_delivery(
         self: &Arc<Self>,
-        host_epoch: Option<u64>,
+        mut unlocked_epoch: impl FnMut() -> Option<u64>,
         extraction_revision: Option<u64>,
     ) -> (Arrival, Option<LockedDelivery>) {
-        let mut state = self.state.lock().unwrap();
-        let session = &mut state.session;
-        if !session.locked {
-            let epoch = host_epoch.map(|host_epoch| session.epoch.unwrap_or(host_epoch));
+        loop {
+            let before = {
+                let mut state = self.state.lock().unwrap();
+                if state.session.locked {
+                    return self.capture_locked(&mut state.session, extraction_revision);
+                }
+                state.session.transition
+            };
+            // Never hold `self.state` while invoking the host session provider.
+            let host_epoch = unlocked_epoch();
+            let mut state = self.state.lock().unwrap();
+            if state.session.locked {
+                return self.capture_locked(&mut state.session, extraction_revision);
+            }
+            if state.session.transition != before {
+                // Re-read after a concurrent lock/unlock transition so a stale `None` cannot
+                // drop an unlocked Delivery.
+                continue;
+            }
+            let epoch = host_epoch.map(|host_epoch| state.session.epoch.unwrap_or(host_epoch));
             return (Arrival::capture(epoch), None);
         }
+    }
+
+    fn capture_locked(
+        self: &Arc<Self>,
+        session: &mut Session,
+        extraction_revision: Option<u64>,
+    ) -> (Arrival, Option<LockedDelivery>) {
         let revision = *self.settings.cancellations().borrow();
         let locked = (extraction_revision == Some(revision)).then(|| {
             // Work canceled by an earlier consent change cannot hold the popup back.

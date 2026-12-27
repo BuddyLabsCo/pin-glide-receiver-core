@@ -4,18 +4,22 @@ use std::{
     sync::{
         Arc, OnceLock, Weak,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        mpsc,
     },
+    thread,
+    time::Duration,
 };
 
 use receiver_core::{
-    Command, Core, DeliveryStatus, Event, ExtractionState, ModelSource, PairingSettings,
-    ReceptionStartup, SecretProtector, SessionStateProvider, Storage,
+    Command, Core, DeliveryStatus, Event, ModelSource, PairingSettings, ReceptionStartup,
+    SecretProtector, SessionStateProvider, Storage,
 };
 use serde_json::json;
-use tokio_tungstenite::tungstenite::Message;
 use zeroize::Zeroizing;
 
 use super::*;
+
+const KEY: [u8; 32] = [7u8; 32];
 
 struct StatefulProtector {
     mask: u8,
@@ -40,6 +44,7 @@ impl SecretProtector for StatefulProtector {
 struct ReentrantSessionProvider {
     core: OnceLock<Weak<Core>>,
     lock_on_next: AtomicBool,
+    relock_to_epoch: AtomicU64,
     epoch: AtomicU64,
     snapshots_observed: AtomicUsize,
 }
@@ -52,187 +57,290 @@ impl SessionStateProvider for ReentrantSessionProvider {
         let snapshot = core.snapshot();
         assert_eq!(snapshot.delivery, DeliveryStatus::Ready);
         self.snapshots_observed.fetch_add(1, Ordering::SeqCst);
+        let relock_epoch = self.relock_to_epoch.swap(0, Ordering::SeqCst);
+        if relock_epoch != 0 {
+            self.epoch.store(relock_epoch, Ordering::SeqCst);
+            core.commands.submit(Command::SessionLocked).unwrap();
+            core.commands
+                .submit(Command::SessionUnlocked {
+                    epoch: relock_epoch,
+                })
+                .unwrap();
+            return None;
+        }
         if self.lock_on_next.swap(false, Ordering::SeqCst) {
             core.commands.submit(Command::SessionLocked).unwrap();
         }
-        Some(self.epoch.load(Ordering::SeqCst))
+        let epoch = self.epoch.load(Ordering::SeqCst);
+        (epoch != 0).then_some(epoch)
+    }
+}
+
+struct CapabilityHarness {
+    _directory: tempfile::TempDir,
+    core: Arc<Core>,
+    protector: Arc<StatefulProtector>,
+    provider: Arc<ReentrantSessionProvider>,
+    model: TcpListener,
+    delivery: Socket,
+}
+
+impl CapabilityHarness {
+    fn start() -> Self {
+        let directory = tempfile::tempdir().unwrap();
+        let protector = Arc::new(StatefulProtector {
+            mask: 0x5A,
+            protect_calls: AtomicUsize::new(0),
+            unprotect_calls: AtomicUsize::new(0),
+        });
+        let storage = Storage::new(directory.path().to_owned(), protector.clone());
+        std::fs::write(
+            directory.path().join("registration.json"),
+            json!({
+                "version": 6,
+                "receiver_id": "receiver-1",
+                "protected_receiver_token": storage.protect(RECEIVER_TOKEN.as_bytes()).unwrap(),
+                "active_pairings": {
+                    "pairing-1": {
+                        "sender_id": "sender-1",
+                        "name": "Phone",
+                        "protected_key": storage.protect(&KEY).unwrap(),
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(protector.protect_calls.load(Ordering::SeqCst), 2);
+
+        let core = Arc::new(Core::start(storage, true, || {}).unwrap());
+        let provider = Arc::new(ReentrantSessionProvider {
+            core: OnceLock::new(),
+            lock_on_next: AtomicBool::new(false),
+            relock_to_epoch: AtomicU64::new(0),
+            epoch: AtomicU64::new(1),
+            snapshots_observed: AtomicUsize::new(0),
+        });
+        assert!(provider.core.set(Arc::downgrade(&core)).is_ok());
+
+        let model = TcpListener::bind("127.0.0.1:0").unwrap();
+        core.set_model_source(ModelSource::Custom).unwrap();
+        core.set_extraction_enabled(true).unwrap();
+        core.save_custom_model(
+            &custom_origin(&model),
+            "synthetic-model",
+            "",
+            Some(CUSTOM_KEY),
+        )
+        .unwrap();
+        assert_eq!(protector.protect_calls.load(Ordering::SeqCst), 3);
+
+        let (listener, service) = listen();
+        let peer = ServicePeer {
+            listener,
+            tls: acceptor(),
+            service,
+        };
+        let settings = PairingSettings {
+            connectivity: Default::default(),
+            unlocked_epoch: provider.clone(),
+            test_code: || None,
+        };
+        assert_eq!(peer.start(&core, &settings), ReceptionStartup::Registered);
+        let delivery = accept_delivery(respond_before_delivery(
+            &peer.tls,
+            &peer.listener,
+            &pairings(false),
+        ));
+        peer.reconcile(RECEIVER_TOKEN, &pairings(false));
+        wait_for(|| core.snapshot().delivery == DeliveryStatus::Ready);
+        assert!(protector.unprotect_calls.load(Ordering::SeqCst) >= 1);
+
+        Self {
+            _directory: directory,
+            core,
+            protector,
+            provider,
+            model,
+            delivery,
+        }
+    }
+
+    fn next_original(&self) -> receiver_core::ReceivedSms {
+        let mut arrived = None;
+        wait_for(|| {
+            arrived = std::iter::from_fn(|| self.core.next_event()).find_map(|event| match event {
+                Event::Original(message) => Some(message),
+                _ => None,
+            });
+            arrived.is_some()
+        });
+        arrived.unwrap()
+    }
+
+    fn finish(mut self) {
+        self.core.stop();
+        assert_peer_left(&mut self.delivery);
     }
 }
 
 #[test]
 fn stateful_protector_lock_free_session_provider_and_latest_otp_order() {
-    let directory = tempfile::tempdir().unwrap();
-    let protector = Arc::new(StatefulProtector {
-        mask: 0x5A,
-        protect_calls: AtomicUsize::new(0),
-        unprotect_calls: AtomicUsize::new(0),
-    });
-    let storage = Storage::new(directory.path().to_owned(), protector.clone());
-    let key = [7u8; 32];
-    std::fs::write(
-        directory.path().join("registration.json"),
-        json!({
-            "version": 6,
-            "receiver_id": "receiver-1",
-            "protected_receiver_token": storage.protect(RECEIVER_TOKEN.as_bytes()).unwrap(),
-            "active_pairings": {
-                "pairing-1": {
-                    "sender_id": "sender-1",
-                    "name": "Phone",
-                    "protected_key": storage.protect(&key).unwrap(),
-                }
-            }
-        })
-        .to_string(),
-    )
-    .unwrap();
-    assert_eq!(protector.protect_calls.load(Ordering::SeqCst), 2);
-
-    let core = Arc::new(Core::start(storage, true, || {}).unwrap());
-    let provider = Arc::new(ReentrantSessionProvider {
-        core: OnceLock::new(),
-        lock_on_next: AtomicBool::new(false),
-        epoch: AtomicU64::new(1),
-        snapshots_observed: AtomicUsize::new(0),
-    });
-    assert!(provider.core.set(Arc::downgrade(&core)).is_ok());
-
-    let (listener, service) = listen();
-    let peer = ServicePeer {
-        listener,
-        tls: acceptor(),
-        service,
-    };
-    let settings = PairingSettings {
-        connectivity: Default::default(),
-        unlocked_epoch: provider.clone(),
-        test_code: || None,
-    };
-    assert_eq!(peer.start(&core, &settings), ReceptionStartup::Registered);
-    let mut delivery = accept_delivery(respond_before_delivery(
-        &peer.tls,
-        &peer.listener,
-        &pairings(false),
-    ));
-    peer.reconcile(RECEIVER_TOKEN, &pairings(false));
-    wait_for(|| core.snapshot().delivery == DeliveryStatus::Ready);
-    assert!(protector.unprotect_calls.load(Ordering::SeqCst) >= 1);
+    let mut harness = CapabilityHarness::start();
 
     // 1. Unlocked arrival: unlocked_epoch() queries Core::snapshot() without deadlocking.
-    let first = deliver(&core, &mut delivery, "pairing-1", "sender-1", &key, 1);
-    assert_eq!(first.original.arrival.unlocked_epoch, Some(1));
-    assert_eq!(provider.snapshots_observed.load(Ordering::SeqCst), 1);
-
-    // 2. Concurrent lock race: unlocked_epoch() submits SessionLocked and then returns Some(1).
-    // Confirmed SessionLocked must override the concurrent unlocked read.
-    provider.lock_on_next.store(true, Ordering::SeqCst);
-    send_authenticated_delivery(
-        &mut delivery,
+    let first = deliver(
+        &harness.core,
+        &mut harness.delivery,
         "pairing-1",
         "sender-1",
-        &key,
-        ("2", 2),
-        json!({"type": "verification_message", "smsText": "Locked race 111111"}),
+        &KEY,
+        1,
     );
-    assert_receipt(&mut delivery, "sender-1", "2");
-    delivery.send(Message::Ping(vec![9].into())).unwrap();
-    assert_eq!(delivery.read().unwrap(), Message::Pong(vec![9].into()));
-    assert_eq!(provider.snapshots_observed.load(Ordering::SeqCst), 2);
-    assert!(!first.source.is_active());
-    assert!(
-        std::iter::from_fn(|| core.next_event()).all(|event| !matches!(event, Event::Original(_))),
-        "SessionLocked must override concurrent unlocked_epoch() reads"
+    assert_eq!(first.original.arrival.unlocked_epoch, Some(1));
+    assert_eq!(
+        harness.provider.snapshots_observed.load(Ordering::SeqCst),
+        1
     );
-
-    // 3. Unlock and verify LatestOtp::order() tracks arrival order across successive extractions.
-    let model = TcpListener::bind("127.0.0.1:0").unwrap();
-    core.set_model_source(ModelSource::Custom).unwrap();
-    core.set_extraction_enabled(true).unwrap();
-    core.save_custom_model(
-        &custom_origin(&model),
-        "synthetic-model",
-        "",
-        Some(CUSTOM_KEY),
-    )
-    .unwrap();
-    provider.epoch.store(2, Ordering::SeqCst);
-    core.commands
-        .submit(Command::SessionUnlocked { epoch: 2 })
-        .unwrap();
-
-    let third = deliver(&core, &mut delivery, "pairing-1", "sender-1", &key, 3);
-    assert_eq!(third.original.arrival.unlocked_epoch, Some(2));
-    respond_with_otp(&model);
-    wait_for_otp(&core, third.original.arrival.order, OTP);
-    let first_otp = core.latest_otp().expect("first OTP available");
+    respond_with_otp(&harness.model);
+    wait_for_otp(&harness.core, first.original.arrival.order, OTP);
+    let first_otp = harness.core.latest_otp().expect("first OTP available");
     assert_eq!(first_otp.code(), OTP);
-    assert_eq!(first_otp.order(), third.original.arrival.order);
+    assert_eq!(first_otp.order(), first.original.arrival.order);
     assert!(first_otp.is_current());
     assert_eq!(
         first_otp.with_current(|| first_otp.order()),
-        Some(third.original.arrival.order)
+        Some(first.original.arrival.order)
     );
 
-    let second_code = "739104";
+    // 2. Concurrent lock race: unlocked_epoch() submits SessionLocked and then returns Some(1).
+    // Confirmed SessionLocked must capture the arrival as locked and emit it only as an Unlock
+    // Candidate after DeliveryWorker finishes extraction and the session unlocks.
+    harness.provider.lock_on_next.store(true, Ordering::SeqCst);
     send_authenticated_delivery(
-        &mut delivery,
+        &mut harness.delivery,
         "pairing-1",
         "sender-1",
-        &key,
-        ("4", 4),
-        json!({"type": "verification_message", "smsText": format!("Second code {second_code}")}),
+        &KEY,
+        ("2", 2),
+        json!({"type": "verification_message", "smsText": "Locked race 111111"}),
     );
-    assert_receipt(&mut delivery, "sender-1", "4");
-    let mut fourth = None;
+    assert_receipt(&mut harness.delivery, "sender-1", "2");
+    respond_with_code(&harness.model, "111111");
     wait_for(|| {
-        fourth = std::iter::from_fn(|| core.next_event()).find_map(|event| match event {
-            Event::Original(message) => Some(message),
-            _ => None,
-        });
-        fourth.is_some()
+        harness
+            .core
+            .latest_otp()
+            .is_some_and(|otp| otp.code() == "111111")
     });
-    let fourth = fourth.unwrap();
-    respond_with_code(&model, second_code);
-    wait_for_otp(&core, fourth.original.arrival.order, second_code);
-    let second_otp = core.latest_otp().expect("second OTP available");
-    assert_eq!(second_otp.code(), second_code);
-    assert_eq!(second_otp.order(), fourth.original.arrival.order);
-    assert!(second_otp.order() > first_otp.order());
-    assert!(second_otp.is_current());
+    assert_eq!(
+        harness.provider.snapshots_observed.load(Ordering::SeqCst),
+        2
+    );
+    assert!(!first.source.is_active());
+    assert!(
+        std::iter::from_fn(|| harness.core.next_event())
+            .all(|event| !matches!(event, Event::Original(_))),
+        "SessionLocked must override concurrent unlocked_epoch() reads"
+    );
+
+    harness.provider.epoch.store(2, Ordering::SeqCst);
+    harness
+        .core
+        .commands
+        .submit(Command::SessionUnlocked { epoch: 2 })
+        .unwrap();
+    let locked_candidate = harness.next_original();
+    assert_eq!(locked_candidate.original.body, "Locked race 111111");
+    assert_eq!(locked_candidate.original.arrival.unlocked_epoch, None);
+    assert_eq!(locked_candidate.display_epoch, Some(2));
+    assert_eq!(locked_candidate.otp, "111111");
+
+    let locked_otp = harness
+        .core
+        .latest_otp()
+        .expect("locked candidate OTP available");
+    assert_eq!(locked_otp.code(), "111111");
+    assert_eq!(locked_otp.order(), locked_candidate.original.arrival.order);
+    assert!(locked_otp.order() > first_otp.order());
+    assert!(locked_otp.is_current());
     assert!(!first_otp.is_current());
-    assert_eq!(first_otp.order(), third.original.arrival.order);
+    assert_eq!(first_otp.order(), first.original.arrival.order);
+    assert_eq!(harness.protector.protect_calls.load(Ordering::SeqCst), 3);
 
-    core.stop();
-    assert_peer_left(&mut delivery);
+    harness.finish();
 }
 
-fn wait_for_otp(core: &Core, order: u64, expected: &str) {
-    wait_for(|| {
-        std::iter::from_fn(|| core.next_event()).any(|event| {
-            matches!(
-                event,
-                Event::PopupUpdate(update)
-                    if update.source.order() == order
-                        && matches!(update.state, ExtractionState::Finished(Some(ref code)) if code == expected)
-            )
-        })
+#[test]
+fn session_unlock_transitions_do_not_drop_in_flight_deliveries() {
+    let mut harness = CapabilityHarness::start();
+
+    // 1. Lock -> unlock via Commands::update_session while SessionStateProvider returns None
+    // while locked: a Delivery arriving during update_session must classify under the new epoch.
+    harness.provider.epoch.store(0, Ordering::SeqCst);
+    harness
+        .core
+        .commands
+        .submit(Command::SessionLocked)
+        .unwrap();
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (sent_tx, sent_rx) = mpsc::channel();
+    let after_update = thread::scope(|scope| {
+        let commands = harness.core.commands.clone();
+        let provider_ref = harness.provider.clone();
+        let unlock_worker = scope.spawn(move || {
+            commands.update_session(|| {
+                entered_tx.send(()).unwrap();
+                sent_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                provider_ref.epoch.store(3, Ordering::SeqCst);
+                Some(3)
+            });
+        });
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        send_authenticated_delivery(
+            &mut harness.delivery,
+            "pairing-1",
+            "sender-1",
+            &KEY,
+            ("3", 3),
+            json!({"type": "verification_message", "smsText": "After update_session 739104"}),
+        );
+        sent_tx.send(()).unwrap();
+        assert_receipt(&mut harness.delivery, "sender-1", "3");
+        unlock_worker.join().unwrap();
+        harness.next_original()
     });
-}
+    assert_eq!(after_update.original.body, "After update_session 739104");
+    assert_eq!(after_update.original.arrival.unlocked_epoch, Some(3));
+    assert_eq!(after_update.display_epoch, Some(3));
+    respond_with_code(&harness.model, "739104");
+    wait_for_otp(&harness.core, after_update.original.arrival.order, "739104");
+    let third_otp = harness.core.latest_otp().expect("third OTP available");
+    assert_eq!(third_otp.code(), "739104");
+    assert_eq!(third_otp.order(), after_update.original.arrival.order);
 
-fn respond_with_code(model: &TcpListener, code: &str) {
-    let mut stream = BufReader::new(tls::accept_loopback(model));
-    let (request, headers, body) = read_request_parts(&mut stream);
-    assert_eq!(request, "POST /v1/chat/completions HTTP/1.1\r\n");
-    assert_bearer(&headers, CUSTOM_KEY);
-    assert!(String::from_utf8(body).unwrap().contains(code));
-    write_response(
-        stream.get_mut(),
-        "200 OK",
-        &json!({
-            "choices": [{
-                "finish_reason": "stop",
-                "message": {"content": json!({"otp": code}).to_string()}
-            }]
-        }),
+    // 2. Concurrent unlocked -> locked -> unlocked transition while unlocked_epoch() returns a
+    // stale None: capture_delivery retries instead of dropping the Delivery.
+    harness.provider.relock_to_epoch.store(4, Ordering::SeqCst);
+    let across_cycle = deliver_text(
+        &harness.core,
+        &mut harness.delivery,
+        "pairing-1",
+        "sender-1",
+        &KEY,
+        4,
+        "Across lock cycle 849205",
     );
+    assert_eq!(across_cycle.original.arrival.unlocked_epoch, Some(4));
+    assert_eq!(across_cycle.display_epoch, Some(4));
+    respond_with_code(&harness.model, "849205");
+    wait_for_otp(&harness.core, across_cycle.original.arrival.order, "849205");
+    let fourth_otp = harness.core.latest_otp().expect("fourth OTP available");
+    assert_eq!(fourth_otp.code(), "849205");
+    assert_eq!(fourth_otp.order(), across_cycle.original.arrival.order);
+    assert!(fourth_otp.order() > third_otp.order());
+    assert!(fourth_otp.is_current());
+    assert!(!third_otp.is_current());
+
+    harness.finish();
 }

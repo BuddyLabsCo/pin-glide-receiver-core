@@ -225,13 +225,12 @@ where
                     .commands
                     .as_ref()
                     .and_then(|core| core.settings.extraction());
-                let host_epoch = self.updates.unlocked_epoch();
                 let (arrival, locked) = match &self.queue.commands {
                     Some(core) => core.capture_delivery(
-                        host_epoch,
+                        || self.updates.unlocked_epoch(),
                         extraction.as_ref().map(|settings| settings.revision),
                     ),
-                    None => (Arrival::capture(host_epoch), None),
+                    None => (Arrival::capture(self.updates.unlocked_epoch()), None),
                 };
                 let header: EventHeader =
                     serde_json::from_str(&text).map_err(|_| DeliveryStatus::Protocol)?;

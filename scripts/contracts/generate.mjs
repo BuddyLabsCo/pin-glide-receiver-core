@@ -94,6 +94,20 @@ try {
     ].join(","),
   ], { stdio: "inherit" });
 
+  // Strip the unused native-tls feature so Cargo.lock stays strictly single-stack rustls.
+  const httpManifest = join(http, "Cargo.toml");
+  const manifestSource = readFileSync(httpManifest, "utf8");
+  const nativeTlsFeature = /^native-tls = \["reqwest\/native-tls"\]\r?\n/m;
+  assert.match(manifestSource, nativeTlsFeature);
+  writeFileSync(httpManifest, manifestSource.replace(nativeTlsFeature, ""));
+
+  // Suppress Clippy warnings on OpenAPI-generated code so workspace Clippy runs with -D warnings.
+  const httpLib = join(http, "src", "lib.rs");
+  const libSource = readFileSync(httpLib, "utf8");
+  const generatedAllows = "#![allow(unused_imports)]\n#![allow(clippy::too_many_arguments)]\n";
+  assert.ok(libSource.startsWith(generatedAllows), "Unexpected generated lib.rs header");
+  writeFileSync(httpLib, `#![allow(clippy::all)]\n${libSource}`);
+
   // Receiver credential rejection must take effect even if the HTTP body stalls.
   const pairingApi = join(http, "src", "apis", "pairing_api.rs");
   const pairingSource = readFileSync(pairingApi, "utf8");

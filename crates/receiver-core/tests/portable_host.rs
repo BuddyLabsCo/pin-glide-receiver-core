@@ -220,13 +220,7 @@ fn assert_recovery(
     core.set_extraction_enabled(true).unwrap();
     let original = deliver(core, &mut delivery, "pairing-2", "sender-2", second_key, 4);
     respond_with_otp(model);
-    let order = original.original.arrival.order;
-    wait_for(|| {
-        std::iter::from_fn(|| core.next_event()).any(|event| {
-            matches!(event, Event::PopupUpdate(update) if update.source.order() == order
-            && matches!(update.state, ExtractionState::Finished(Some(ref code)) if code == OTP))
-        })
-    });
+    wait_for_otp(core, original.original.arrival.order, OTP);
     let latest = core
         .latest_otp()
         .expect("Custom provider made an OTP available");
@@ -364,6 +358,18 @@ fn deliver(
     key: &[u8; 32],
     seq: u8,
 ) -> receiver_core::ReceivedSms {
+    deliver_text(core, delivery, pairing, sender, key, seq, ORIGINAL)
+}
+
+fn deliver_text(
+    core: &Core,
+    delivery: &mut Socket,
+    pairing: &str,
+    sender: &str,
+    key: &[u8; 32],
+    seq: u8,
+    text: &str,
+) -> receiver_core::ReceivedSms {
     send_authenticated_delivery(
         delivery,
         pairing,
@@ -371,7 +377,7 @@ fn deliver(
         key,
         (&seq.to_string(), seq),
         json!({
-            "type":"verification_message", "smsText":ORIGINAL
+            "type":"verification_message", "smsText":text
         }),
     );
     assert_receipt(delivery, sender, &seq.to_string());
@@ -384,10 +390,23 @@ fn deliver(
         original.is_some()
     });
     let original = original.unwrap();
-    assert_eq!(original.original.body, ORIGINAL);
+    assert_eq!(original.original.body, text);
     assert_eq!(original.original.pairing_id, pairing);
     assert_private_views(core);
     original
+}
+
+fn wait_for_otp(core: &Core, order: u64, expected: &str) {
+    wait_for(|| {
+        std::iter::from_fn(|| core.next_event()).any(|event| {
+            matches!(
+                event,
+                Event::PopupUpdate(update)
+                    if update.source.order() == order
+                        && matches!(update.state, ExtractionState::Finished(Some(ref code)) if code == expected)
+            )
+        })
+    });
 }
 
 fn assert_private_views(core: &Core) {
@@ -407,16 +426,20 @@ fn custom_origin(model: &TcpListener) -> String {
 }
 
 fn respond_with_otp(model: &TcpListener) {
+    respond_with_code(model, OTP);
+}
+
+fn respond_with_code(model: &TcpListener, code: &str) {
     let mut stream = BufReader::new(tls::accept_loopback(model));
     let (request, headers, body) = read_request_parts(&mut stream);
     assert_eq!(request, "POST /v1/chat/completions HTTP/1.1\r\n");
     assert_bearer(&headers, CUSTOM_KEY);
-    assert!(String::from_utf8(body).unwrap().contains(ORIGINAL));
+    assert!(String::from_utf8(body).unwrap().contains(code));
     write_response(
         stream.get_mut(),
         "200 OK",
         &json!({
-            "choices": [{"finish_reason":"stop", "message":{"content":json!({"otp":OTP}).to_string()}}]
+            "choices": [{"finish_reason":"stop", "message":{"content":json!({"otp":code}).to_string()}}]
         }),
     );
 }
