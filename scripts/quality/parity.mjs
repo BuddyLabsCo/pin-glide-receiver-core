@@ -292,29 +292,33 @@ export function extractPublicApi(
   return symbols;
 }
 
+function isPlainObject(value) {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
 export function validateParityManifestSchema(
   parityManifest,
   approvedRustOnly = APPROVED_RUST_ONLY_SYMBOLS,
 ) {
   const errors = [];
-  if (!parityManifest || typeof parityManifest !== "object" || Array.isArray(parityManifest)) {
-    return { ok: false, errors: ["api-parity.json must be a JSON object"] };
+  if (!isPlainObject(parityManifest)) {
+    return { ok: false, hasMaps: false, errors: ["api-parity.json must be a JSON object"] };
   }
   if (parityManifest.schema_version !== 1) {
     errors.push(
       `api-parity.json schema_version must be 1, found ${String(parityManifest.schema_version)}`,
     );
   }
-  const mapped = parityManifest.mapped;
-  const rustOnly = parityManifest.rust_only;
-  if (!mapped || typeof mapped !== "object" || Array.isArray(mapped)) {
+  const { mapped, rust_only: rustOnly } = parityManifest;
+  const hasMaps = isPlainObject(mapped) && isPlainObject(rustOnly);
+  if (!isPlainObject(mapped)) {
     errors.push("api-parity.json must contain a mapped object");
   }
-  if (!rustOnly || typeof rustOnly !== "object" || Array.isArray(rustOnly)) {
+  if (!isPlainObject(rustOnly)) {
     errors.push("api-parity.json must contain a rust_only object");
   }
-  if (errors.length > 0) {
-    return { ok: false, errors };
+  if (!hasMaps) {
+    return { ok: false, hasMaps: false, errors };
   }
 
   for (const [coreSymbol, ffiTarget] of Object.entries(mapped)) {
@@ -327,7 +331,7 @@ export function validateParityManifestSchema(
   }
 
   for (const [coreSymbol, entry] of Object.entries(rustOnly)) {
-    if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+    if (!isPlainObject(entry)) {
       errors.push(`rust_only entry "${coreSymbol}" must be an object with a non-empty reason`);
     } else if (typeof entry.reason !== "string" || !entry.reason.trim()) {
       errors.push(`rust_only entry "${coreSymbol}" is missing a non-empty reason`);
@@ -339,7 +343,7 @@ export function validateParityManifestSchema(
     }
   }
 
-  return { ok: errors.length === 0, errors };
+  return { ok: errors.length === 0, hasMaps: true, errors };
 }
 
 export function verifyParity({
@@ -349,17 +353,7 @@ export function verifyParity({
   approvedRustOnly = APPROVED_RUST_ONLY_SYMBOLS,
 }) {
   const schema = validateParityManifestSchema(parityManifest, approvedRustOnly);
-  if (
-    !parityManifest ||
-    typeof parityManifest !== "object" ||
-    Array.isArray(parityManifest) ||
-    !parityManifest.mapped ||
-    typeof parityManifest.mapped !== "object" ||
-    Array.isArray(parityManifest.mapped) ||
-    !parityManifest.rust_only ||
-    typeof parityManifest.rust_only !== "object" ||
-    Array.isArray(parityManifest.rust_only)
-  ) {
+  if (!schema.hasMaps) {
     return {
       ok: false,
       errors: schema.errors,

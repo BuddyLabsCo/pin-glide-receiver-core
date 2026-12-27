@@ -489,10 +489,47 @@ test("runParityCheck invokes pinned nightly rustdoc JSON with exact flags and va
     writeFileSync(join(docDir, "receiver_core_ffi.json"), JSON.stringify(makeFfiRustdocFixture()));
     const parityPath = join(dir, "api-parity.json");
     writeFileSync(parityPath, JSON.stringify(makeBaseParityManifest()));
+    const lockfilePath = join(dir, "tools.lock.json");
+    const dummySha = "a".repeat(64);
+    writeFileSync(
+      lockfilePath,
+      JSON.stringify({
+        cargoDeny: {
+          version: "0.22.3",
+          tag: "0.22.3",
+          targets: {
+            "linux-x64": {
+              asset: "cargo-deny-linux.tar.gz",
+              url: "https://example.invalid/linux.tar.gz",
+              executable: "cargo-deny",
+              sha256: dummySha,
+            },
+            "win32-x64": {
+              asset: "cargo-deny-win.tar.gz",
+              url: "https://example.invalid/win.tar.gz",
+              executable: "cargo-deny.exe",
+              sha256: dummySha,
+            },
+            "darwin-arm64": {
+              asset: "cargo-deny-mac.tar.gz",
+              url: "https://example.invalid/mac.tar.gz",
+              executable: "cargo-deny",
+              sha256: dummySha,
+            },
+          },
+        },
+        rustdocNightly: {
+          toolchain: "nightly-2026-06-15",
+          date: "2026-06-15",
+          profile: "minimal",
+        },
+      }),
+    );
 
     const calls = [];
     const result = runParityCheck({
       rootDir: dir,
+      lockfilePath,
       parityPath,
       targetDir,
       run: (cmd, args, opts) => {
@@ -501,11 +538,11 @@ test("runParityCheck invokes pinned nightly rustdoc JSON with exact flags and va
       },
     });
     assert.equal(result.ok, true);
-    assert.equal(result.toolchain, "nightly-2026-12-27");
+    assert.equal(result.toolchain, "nightly-2026-06-15");
     assert.equal(calls.length, 1);
     assert.equal(calls[0].cmd, "cargo");
     assert.deepEqual(calls[0].args, [
-      "+nightly-2026-12-27",
+      "+nightly-2026-06-15",
       "doc",
       "--locked",
       "--no-deps",

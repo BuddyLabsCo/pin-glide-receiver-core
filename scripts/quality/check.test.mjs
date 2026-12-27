@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { delimiter, dirname, join } from "node:path";
+import { delimiter, dirname, join, resolve } from "node:path";
 import test from "node:test";
 import {
   checkAdvisories,
@@ -470,9 +470,9 @@ test("checkLint, checkAdvisories (including Windows Path key), and parseCliArgs 
 
   const parsed = parseCliArgs(["parity", "--root", "/repo", "--bin-dir", "/tools"]);
   assert.equal(parsed.command, "parity");
-  assert.equal(parsed.rootDir, "/repo");
-  assert.equal(parsed.binDir, "/tools");
-  assert.equal(parsed.parityPath, "/repo/crates/receiver-core-ffi/api-parity.json");
+  assert.equal(parsed.rootDir, resolve("/repo"));
+  assert.equal(parsed.binDir, resolve("/tools"));
+  assert.equal(parsed.parityPath, join(resolve("/repo"), "crates/receiver-core-ffi/api-parity.json"));
   assert.throws(() => parseCliArgs(["source", "--unknown"]), /Unknown option/);
   assert.throws(() => parseCliArgs(["source", "--root"]), /Missing value for option --root/);
 });
