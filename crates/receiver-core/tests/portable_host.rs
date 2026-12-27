@@ -381,6 +381,14 @@ fn deliver_text(
         }),
     );
     assert_receipt(delivery, sender, &seq.to_string());
+    let original = next_original(core);
+    assert_eq!(original.original.body, text);
+    assert_eq!(original.original.pairing_id, pairing);
+    assert_private_views(core);
+    original
+}
+
+fn next_original(core: &Core) -> receiver_core::ReceivedSms {
     let mut original = None;
     wait_for(|| {
         original = std::iter::from_fn(|| core.next_event()).find_map(|event| match event {
@@ -389,11 +397,7 @@ fn deliver_text(
         });
         original.is_some()
     });
-    let original = original.unwrap();
-    assert_eq!(original.original.body, text);
-    assert_eq!(original.original.pairing_id, pairing);
-    assert_private_views(core);
-    original
+    original.unwrap()
 }
 
 fn wait_for_otp(core: &Core, order: u64, expected: &str) {

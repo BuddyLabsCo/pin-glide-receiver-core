@@ -51,6 +51,9 @@ struct ReentrantSessionProvider {
 
 impl SessionStateProvider for ReentrantSessionProvider {
     fn unlocked_epoch(&self) -> Option<u64> {
+        // Sample the host epoch before calling Core::snapshot() so an eager call made while
+        // Commands::update_session holds Core's state mutex observes the pre-unlock value.
+        let epoch = self.epoch.load(Ordering::SeqCst);
         let core = self.core.get()?.upgrade()?;
         // Calling Core::snapshot() acquires Core's internal state mutex and would deadlock
         // if Core held that mutex across SessionStateProvider::unlocked_epoch().
@@ -71,7 +74,6 @@ impl SessionStateProvider for ReentrantSessionProvider {
         if self.lock_on_next.swap(false, Ordering::SeqCst) {
             core.commands.submit(Command::SessionLocked).unwrap();
         }
-        let epoch = self.epoch.load(Ordering::SeqCst);
         (epoch != 0).then_some(epoch)
     }
 }
@@ -167,15 +169,7 @@ impl CapabilityHarness {
     }
 
     fn next_original(&self) -> receiver_core::ReceivedSms {
-        let mut arrived = None;
-        wait_for(|| {
-            arrived = std::iter::from_fn(|| self.core.next_event()).find_map(|event| match event {
-                Event::Original(message) => Some(message),
-                _ => None,
-            });
-            arrived.is_some()
-        });
-        arrived.unwrap()
+        next_original(&self.core)
     }
 
     fn finish(mut self) {
@@ -285,6 +279,7 @@ fn session_unlock_transitions_do_not_drop_in_flight_deliveries() {
         .unwrap();
     let (entered_tx, entered_rx) = mpsc::channel();
     let (sent_tx, sent_rx) = mpsc::channel();
+    let (receipt_tx, receipt_rx) = mpsc::channel();
     let after_update = thread::scope(|scope| {
         let commands = harness.core.commands.clone();
         let provider_ref = harness.provider.clone();
@@ -292,6 +287,10 @@ fn session_unlock_transitions_do_not_drop_in_flight_deliveries() {
             commands.update_session(|| {
                 entered_tx.send(()).unwrap();
                 sent_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                assert_eq!(
+                    receipt_rx.recv_timeout(Duration::from_millis(150)),
+                    Err(mpsc::RecvTimeoutError::Timeout)
+                );
                 provider_ref.epoch.store(3, Ordering::SeqCst);
                 Some(3)
             });
@@ -307,6 +306,7 @@ fn session_unlock_transitions_do_not_drop_in_flight_deliveries() {
         );
         sent_tx.send(()).unwrap();
         assert_receipt(&mut harness.delivery, "sender-1", "3");
+        let _ = receipt_tx.send(());
         unlock_worker.join().unwrap();
         harness.next_original()
     });
