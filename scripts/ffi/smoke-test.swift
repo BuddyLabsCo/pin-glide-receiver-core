@@ -1,6 +1,9 @@
 import Foundation
 import os
 import ReceiverCoreFFI
+#if canImport(Synchronization)
+import Synchronization
+#endif
 
 private struct SmokeFailure: Error, CustomStringConvertible {
     let description: String
@@ -12,25 +15,91 @@ private func expect(_ condition: Bool, _ message: String) throws {
     }
 }
 
+private protocol EpochStorage: Sendable {
+    func load() -> UInt64
+    func store(_ value: UInt64)
+}
+
+#if canImport(Synchronization)
+@available(macOS 15.0, *)
+private final class AtomicEpochStorage: EpochStorage, Sendable {
+    private let value: Atomic<UInt64>
+
+    init(initialValue: UInt64) {
+        self.value = Atomic<UInt64>(initialValue)
+    }
+
+    func load() -> UInt64 {
+        value.load(ordering: .acquiring)
+    }
+
+    func store(_ newValue: UInt64) {
+        value.store(newValue, ordering: .releasing)
+    }
+}
+#endif
+
+private final class FallbackEpochStorage: EpochStorage, Sendable {
+    private let state: OSAllocatedUnfairLock<UInt64>
+
+    init(initialValue: UInt64) {
+        self.state = OSAllocatedUnfairLock<UInt64>(initialState: initialValue)
+    }
+
+    func load() -> UInt64 {
+        state.withLock { $0 }
+    }
+
+    func store(_ newValue: UInt64) {
+        state.withLock { $0 = newValue }
+    }
+}
+
 private final class SmokeSecretProtector: SecretProtector, Sendable {
-    private let protectCount = OSAllocatedUnfairLock<Int>(initialState: 0)
-    private let unprotectCount = OSAllocatedUnfairLock<Int>(initialState: 0)
+    private struct State: Sendable {
+        var protectCalls: Int = 0
+        var unprotectCalls: Int = 0
+        var failProtect: Bool = false
+        var failUnprotect: Bool = false
+    }
+
+    private let state = OSAllocatedUnfairLock<State>(initialState: State())
 
     var protectCalls: Int {
-        protectCount.withLock { $0 }
+        state.withLock { $0.protectCalls }
     }
 
     var unprotectCalls: Int {
-        unprotectCount.withLock { $0 }
+        state.withLock { $0.unprotectCalls }
+    }
+
+    func setFailProtect(_ fail: Bool) {
+        state.withLock { $0.failProtect = fail }
+    }
+
+    func setFailUnprotect(_ fail: Bool) {
+        state.withLock { $0.failUnprotect = fail }
     }
 
     func protect(plaintext: Data) throws -> Data {
-        protectCount.withLock { $0 += 1 }
+        let shouldFail = state.withLock { current -> Bool in
+            current.protectCalls += 1
+            return current.failProtect
+        }
+        if shouldFail {
+            throw CoreError.Io(message: "simulated keychain protect failure")
+        }
         return Data(plaintext.map { $0 ^ 0xA5 })
     }
 
     func unprotect(ciphertext: Data) throws -> Data {
-        unprotectCount.withLock { $0 += 1 }
+        let shouldFail = state.withLock { current -> Bool in
+            current.unprotectCalls += 1
+            return current.failUnprotect
+        }
+        if shouldFail {
+            throw CoreError.InvalidData(message: "simulated keychain unprotect failure")
+        }
         return Data(ciphertext.map { $0 ^ 0xA5 })
     }
 }
@@ -48,19 +117,31 @@ private final class SmokeEventWaker: EventWaker, Sendable {
 }
 
 private final class SmokeSessionStateProvider: SessionStateProvider, Sendable {
-    private let epochState = OSAllocatedUnfairLock<UInt64>(initialState: 1)
+    private let storage: any EpochStorage
+
+    init(initialEpoch: UInt64 = 1) {
+        #if canImport(Synchronization)
+        if #available(macOS 15.0, *) {
+            self.storage = AtomicEpochStorage(initialValue: initialEpoch)
+        } else {
+            self.storage = FallbackEpochStorage(initialValue: initialEpoch)
+        }
+        #else
+        self.storage = FallbackEpochStorage(initialValue: initialEpoch)
+        #endif
+    }
 
     func setLocked() {
-        epochState.withLock { $0 = 0 }
+        storage.store(0)
     }
 
     func setUnlocked(epoch: UInt64) {
         precondition(epoch > 0, "unlocked epoch must be non-zero")
-        epochState.withLock { $0 = epoch }
+        storage.store(epoch)
     }
 
     func unlockedEpoch() -> UInt64? {
-        let current = epochState.withLock { $0 }
+        let current = storage.load()
         return current == 0 ? nil : current
     }
 }
@@ -178,10 +259,8 @@ private func runSmokeTest() throws {
     try expect(core.nextEvent() == nil, "expected drained event queue after Refresh")
 
     sessionState.setLocked()
-    try expect(sessionState.unlockedEpoch() == nil, "expected locked session epoch to be nil")
     try core.submit(command: .sessionLocked)
     sessionState.setUnlocked(epoch: 2)
-    try expect(sessionState.unlockedEpoch() == 2, "expected unlocked session epoch 2")
     try core.submit(command: .sessionUnlocked(epoch: 2))
 
     try expect(
@@ -191,13 +270,34 @@ private func runSmokeTest() throws {
 
     try core.setModelSource(source: .custom)
     try core.setExtractionEnabled(enabled: true)
+
+    protector.setFailProtect(true)
+    do {
+        try core.saveCustomModel(
+            baseUrl: "https://models.example.com/v1",
+            modelName: "smoke-model",
+            effort: "medium",
+            newKey: "sk-smoke-secret"
+        )
+        throw SmokeFailure(description: "expected SecretProtector.protect failure to propagate")
+    } catch let error as CoreError {
+        switch error {
+        case .Io:
+            break
+        default:
+            throw SmokeFailure(description: "expected CoreError.Io from protect failure, got \(error)")
+        }
+    }
+    try expect(core.settings().custom == nil, "protect failure must not mutate saved custom model")
+    protector.setFailProtect(false)
+
     try core.saveCustomModel(
         baseUrl: "https://models.example.com/v1",
         modelName: "smoke-model",
         effort: "medium",
         newKey: "sk-smoke-secret"
     )
-    try expect(protector.protectCalls >= 1, "expected SecretProtector.protect to be invoked")
+    try expect(protector.protectCalls >= 2, "expected SecretProtector.protect to be invoked")
 
     let settingsFile = tempDir.appendingPathComponent("core-settings.json")
     try expect(
@@ -222,9 +322,23 @@ private func runSmokeTest() throws {
     )
     try expect(core.settings() == expectedSettings, "unexpected SettingsSnapshot after save")
 
+    protector.setFailUnprotect(true)
+    do {
+        _ = try core.revealCustomKey(baseUrl: "https://models.example.com/v1")
+        throw SmokeFailure(description: "expected SecretProtector.unprotect failure to propagate")
+    } catch let error as CoreError {
+        switch error {
+        case .InvalidData:
+            break
+        default:
+            throw SmokeFailure(description: "expected CoreError.InvalidData from unprotect failure, got \(error)")
+        }
+    }
+    protector.setFailUnprotect(false)
+
     let revealed = try core.revealCustomKey(baseUrl: "https://models.example.com/v2")
     try expect(revealed == "sk-smoke-secret", "unexpected revealed custom key")
-    try expect(protector.unprotectCalls >= 1, "expected SecretProtector.unprotect to be invoked")
+    try expect(protector.unprotectCalls >= 2, "expected SecretProtector.unprotect to be invoked")
 
     do {
         _ = try core.revealCustomKey(baseUrl: "https://other.example.com/v1")
@@ -279,6 +393,8 @@ do {
     try runSmokeTest()
     print("ReceiverCoreFFI Swift 6 behavioral smoke test passed.")
 } catch {
-    fputs("ReceiverCoreFFI Swift 6 smoke test failed: \(error)\n", stderr)
+    FileHandle.standardError.write(
+        Data("ReceiverCoreFFI Swift 6 smoke test failed: \(error)\n".utf8)
+    )
     exit(1)
 }

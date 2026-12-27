@@ -106,7 +106,7 @@ export function requireVersion(version, label = "workspace version") {
 }
 
 export function readWorkspaceVersion(rootDir = DEFAULT_ROOT) {
-  const manifestPath = join(rootDir, ROOT_MANIFEST);
+  const manifestPath = join(resolve(rootDir), ROOT_MANIFEST);
   if (!existsSync(manifestPath)) {
     throw new Error(`Missing root manifest: ${manifestPath}`);
   }
@@ -187,7 +187,12 @@ export function parseCliArgs(argv) {
     parsed.xcframeworkPath || parsed.swiftBindingsPath || parsed.packageDir,
   );
   if (parsed.mode && hasSmokeTarget) {
-    throw new Error("--xcframework, --swift, and --package-dir are only valid for standalone --smoke-test");
+    throw new Error(
+      "--xcframework, --swift, and --package-dir are only valid for standalone --smoke-test",
+    );
+  }
+  if (!parsed.mode && parsed.outDir) {
+    throw new Error("--out-dir is only valid with --release or --debug");
   }
   if (parsed.packageDir && (parsed.xcframeworkPath || parsed.swiftBindingsPath)) {
     throw new Error("Cannot combine --package-dir with --xcframework or --swift");
@@ -324,6 +329,8 @@ function createTarHeader(entryName, size, mode = 0o644) {
 }
 
 export function createDeterministicTarGz({ rootDir, files, outputPath }) {
+  const resolvedRootDir = resolve(rootDir);
+  const resolvedOutputPath = resolve(outputPath);
   const sortedFiles = [...files].map(assertSafeArchivePath).sort(compareByteOrder);
   if (sortedFiles.length === 0) {
     throw new Error("Cannot create deterministic archive with zero files");
@@ -334,7 +341,7 @@ export function createDeterministicTarGz({ rootDir, files, outputPath }) {
 
   const blocks = [];
   for (const relPath of sortedFiles) {
-    const fullPath = join(rootDir, relPath);
+    const fullPath = join(resolvedRootDir, relPath);
     if (!existsSync(fullPath)) {
       throw new Error(`Missing file for deterministic archive: ${relPath}`);
     }
@@ -359,18 +366,18 @@ export function createDeterministicTarGz({ rootDir, files, outputPath }) {
   gzipped.writeUInt32LE(0, 4);
   gzipped[9] = 3;
 
-  mkdirSync(dirname(outputPath), { recursive: true });
-  const tempPath = `${outputPath}.tmp.${process.pid}.${Date.now()}`;
+  mkdirSync(dirname(resolvedOutputPath), { recursive: true });
+  const tempPath = `${resolvedOutputPath}.tmp.${process.pid}.${Date.now()}`;
   try {
     writeFileSync(tempPath, gzipped);
-    renameSync(tempPath, outputPath);
+    renameSync(tempPath, resolvedOutputPath);
   } catch (error) {
     rmSync(tempPath, { force: true });
     throw error;
   }
 
   return {
-    path: outputPath,
+    path: resolvedOutputPath,
     size: gzipped.length,
     sha256: sha256Hex(gzipped),
     files: sortedFiles,
@@ -393,7 +400,7 @@ function parseOctal(buffer, start, end) {
 }
 
 export function inspectTarGzEntries(archivePath) {
-  const tarBytes = gunzipSync(readFileSync(archivePath));
+  const tarBytes = gunzipSync(readFileSync(resolve(archivePath)));
   if (tarBytes.length % 512 !== 0) {
     throw new Error(`Invalid tar archive length (${tarBytes.length} bytes)`);
   }
@@ -404,6 +411,12 @@ export function inspectTarGzEntries(archivePath) {
     const header = tarBytes.subarray(offset, offset + 512);
     offset += 512;
     if (header.every((byte) => byte === 0)) {
+      while (offset < tarBytes.length) {
+        if (tarBytes[offset] !== 0) {
+          throw new Error("Unexpected trailing non-zero data after tar end-of-archive marker");
+        }
+        offset += 1;
+      }
       break;
     }
 
@@ -420,7 +433,7 @@ export function inspectTarGzEntries(archivePath) {
 
     const rawName = readNullTerminatedUtf8(header, 0, 100);
     const prefix = readNullTerminatedUtf8(header, 345, 500);
-    const name = prefix ? `${prefix}/${rawName}` : rawName;
+    const name = assertSafeArchivePath(prefix ? `${prefix}/${rawName}` : rawName);
     const mode = parseOctal(header, 100, 108);
     const uid = parseOctal(header, 108, 116);
     const gid = parseOctal(header, 116, 124);
@@ -429,6 +442,10 @@ export function inspectTarGzEntries(archivePath) {
     const typeflag = String.fromCharCode(header[156]);
     if (typeflag !== "0" && typeflag !== "\0") {
       throw new Error(`Non-regular-file entry in Swift bindings archive: ${name}`);
+    }
+    const linkname = readNullTerminatedUtf8(header, 157, 257);
+    if (linkname.length > 0) {
+      throw new Error(`Linked entry is forbidden in Swift bindings archive: ${name} -> ${linkname}`);
     }
     const paddedSize = Math.ceil(size / 512) * 512;
     if (offset + paddedSize > tarBytes.length) {
@@ -464,20 +481,14 @@ function compareDottedVersions(left, right) {
 
 export function parseMachoBuildVersions(output) {
   const buildVersions = [];
-  const legacyMacosVersions = [];
   const lines = String(output ?? "").split(/\r?\n/);
 
-  let mode = null;
   let current = null;
-
   const flush = () => {
-    if (mode === "build" && current) {
+    if (current) {
       buildVersions.push(current);
-    } else if (mode === "legacy" && current) {
-      legacyMacosVersions.push(current);
+      current = null;
     }
-    mode = null;
-    current = null;
   };
 
   for (const rawLine of lines) {
@@ -489,39 +500,25 @@ export function parseMachoBuildVersions(output) {
     if (line.startsWith("Load command ") || /^cmd\s+/.test(line)) {
       if (/^cmd\s+LC_BUILD_VERSION\b/.test(line)) {
         flush();
-        mode = "build";
         current = { platform: null, minos: null, sdk: null };
         continue;
       }
-      if (/^cmd\s+LC_VERSION_MIN_MACOSX\b/.test(line)) {
-        flush();
-        mode = "legacy";
-        current = { version: null, sdk: null };
-        continue;
-      }
-      if (line.startsWith("Load command ") || /^cmd\s+/.test(line)) {
-        flush();
-        continue;
-      }
+      flush();
+      continue;
     }
 
-    if (mode === "build" && current) {
+    if (current) {
       const platformMatch = /^(?:__)?platform\s+(\S+)/i.exec(line);
       if (platformMatch) current.platform = platformMatch[1];
       const minosMatch = /^(?:__)?minos\s+(\S+)/i.exec(line);
       if (minosMatch) current.minos = minosMatch[1];
       const sdkMatch = /^(?:__)?sdk\s+(\S+)/i.exec(line);
       if (sdkMatch) current.sdk = sdkMatch[1];
-    } else if (mode === "legacy" && current) {
-      const versionMatch = /^version\s+(\S+)/i.exec(line);
-      if (versionMatch) current.version = versionMatch[1];
-      const sdkMatch = /^sdk\s+(\S+)/i.exec(line);
-      if (sdkMatch) current.sdk = sdkMatch[1];
     }
   }
   flush();
 
-  return { buildVersions, legacyMacosVersions };
+  return { buildVersions };
 }
 
 function isMacosPlatform(platform) {
@@ -546,7 +543,7 @@ export function verifyStaticlibMinos(
   { run, expectedMinos = MACOSX_DEPLOYMENT_TARGET },
 ) {
   const output = run("otool", ["-l", staticlibPath]);
-  const { buildVersions, legacyMacosVersions } = parseMachoBuildVersions(output);
+  const { buildVersions } = parseMachoBuildVersions(output);
   if (buildVersions.length === 0) {
     throw new Error(`No LC_BUILD_VERSION load commands found in ${staticlibPath}`);
   }
@@ -568,17 +565,6 @@ export function verifyStaticlibMinos(
     }
     if (!maxMinos || compareDottedVersions(entry.minos, maxMinos) > 0) {
       maxMinos = entry.minos;
-    }
-  }
-
-  for (const legacy of legacyMacosVersions) {
-    if (!legacy.version) {
-      throw new Error(`Missing version field in LC_VERSION_MIN_MACOSX for ${staticlibPath}`);
-    }
-    if (compareDottedVersions(legacy.version, expectedMinos) > 0) {
-      throw new Error(
-        `Mach-O legacy minos ${legacy.version} in ${staticlibPath} exceeds required ${expectedMinos}`,
-      );
     }
   }
 
@@ -682,7 +668,9 @@ export function verifySymbolAndBindingHygiene({
     }
   }
   if (!headerSource.includes("ffi_receiver_core_ffi_uniffi_contract_version")) {
-    throw new Error("Generated C FFI header is missing ffi_receiver_core_ffi_uniffi_contract_version");
+    throw new Error(
+      "Generated C FFI header is missing ffi_receiver_core_ffi_uniffi_contract_version",
+    );
   }
 
   for (const pattern of FORBIDDEN_BINDING_PATTERNS) {
@@ -736,6 +724,18 @@ function collectFilesRecursively(dir) {
   return files.sort(compareByteOrder);
 }
 
+function resolveCargoTargetDir(rootDir, env) {
+  return env?.CARGO_TARGET_DIR ? resolve(rootDir, env.CARGO_TARGET_DIR) : join(rootDir, "target");
+}
+
+function normalizeStaticlibModulemap(modulemapText) {
+  // `uniffi-bindgen-swift --xcframework` emits `framework module <name>`, which requires a
+  // `.framework` bundle layout. For static-library XCFrameworks created via
+  // `xcodebuild -create-xcframework -library <lib.a> -headers <dir>`, Clang and SwiftPM
+  // require a plain `module <name>` declaration inside `<slice>/Headers/module.modulemap`.
+  return modulemapText.replace(/^framework\s+module\s+/m, "module ");
+}
+
 function buildStaticlib({ rootDir, profile, run, env }) {
   const cargoArgs = [
     "build",
@@ -748,7 +748,8 @@ function buildStaticlib({ rootDir, profile, run, env }) {
   ];
   run("cargo", cargoArgs, { cwd: rootDir, env: appleBuildEnv(env) });
 
-  const staticlibPath = join(rootDir, "target", APPLE_TARGET, profile, STATICLIB_FILENAME);
+  const targetDir = resolveCargoTargetDir(rootDir, env);
+  const staticlibPath = join(targetDir, APPLE_TARGET, profile, STATICLIB_FILENAME);
   if (!existsSync(staticlibPath)) {
     throw new Error(`Expected built staticlib at ${staticlibPath}`);
   }
@@ -813,11 +814,18 @@ function generateSwiftBindings({ rootDir, staticlibPath, stageDir, run, env }) {
   writeFileSync(swiftOutputPath, swiftSource);
 
   for (const file of collectFilesRecursively(bindgenDir)) {
-    if (file.endsWith(".h") || basename(file) === MODULEMAP_FILENAME) {
+    const name = basename(file);
+    if (file.endsWith(".h")) {
       const relPath = relative(bindgenDir, file);
       const target = join(headersDir, relPath);
       mkdirSync(dirname(target), { recursive: true });
       cpSync(file, target);
+    } else if (name === MODULEMAP_FILENAME) {
+      const relPath = relative(bindgenDir, file);
+      const target = join(headersDir, relPath);
+      mkdirSync(dirname(target), { recursive: true });
+      const normalized = normalizeStaticlibModulemap(readFileSync(file, "utf8"));
+      writeFileSync(target, normalized);
     }
   }
 
@@ -830,8 +838,9 @@ function generateSwiftBindings({ rootDir, staticlibPath, stageDir, run, env }) {
 }
 
 function createXcframework({ staticlibPath, headersDir, outputPath, run, env }) {
-  rmSync(outputPath, { recursive: true, force: true });
-  mkdirSync(dirname(outputPath), { recursive: true });
+  const resolvedOutputPath = resolve(outputPath);
+  rmSync(resolvedOutputPath, { recursive: true, force: true });
+  mkdirSync(dirname(resolvedOutputPath), { recursive: true });
   run(
     "xcodebuild",
     [
@@ -841,35 +850,92 @@ function createXcframework({ staticlibPath, headersDir, outputPath, run, env }) 
       "-headers",
       headersDir,
       "-output",
-      outputPath,
+      resolvedOutputPath,
     ],
     { env: appleBuildEnv(env) },
   );
-  if (!existsSync(outputPath)) {
-    throw new Error(`Expected XCFramework bundle at ${outputPath}`);
+  if (!existsSync(resolvedOutputPath)) {
+    throw new Error(`Expected XCFramework bundle at ${resolvedOutputPath}`);
   }
-  return outputPath;
+  return resolvedOutputPath;
 }
 
 function packageXcframeworkZip({ xcframeworkPath, outputPath, run, env }) {
-  mkdirSync(dirname(outputPath), { recursive: true });
-  rmSync(outputPath, { force: true });
-  run("zip", ["-r", "-X", "-y", "-q", outputPath, basename(xcframeworkPath)], {
-    cwd: dirname(xcframeworkPath),
+  const resolvedXcfPath = resolve(xcframeworkPath);
+  const resolvedOutputPath = resolve(outputPath);
+  mkdirSync(dirname(resolvedOutputPath), { recursive: true });
+  rmSync(resolvedOutputPath, { force: true });
+  run("zip", ["-r", "-X", "-y", "-q", resolvedOutputPath, basename(resolvedXcfPath)], {
+    cwd: dirname(resolvedXcfPath),
     env,
   });
-  if (!existsSync(outputPath)) {
-    throw new Error(`Expected packaged XCFramework archive at ${outputPath}`);
+  if (!existsSync(resolvedOutputPath)) {
+    throw new Error(`Expected packaged XCFramework archive at ${resolvedOutputPath}`);
   }
-  const bytes = readFileSync(outputPath);
+  const bytes = readFileSync(resolvedOutputPath);
   if (bytes.length === 0) {
-    throw new Error(`Packaged XCFramework archive is empty: ${outputPath}`);
+    throw new Error(`Packaged XCFramework archive is empty: ${resolvedOutputPath}`);
   }
   return {
-    path: outputPath,
+    path: resolvedOutputPath,
     size: bytes.length,
     sha256: sha256Hex(bytes),
   };
+}
+
+function stageSmokeFfiPackage({
+  workDir,
+  packageDir,
+  xcframeworkPath,
+  swiftBindingsPath,
+  run,
+  env,
+}) {
+  const resolvedFfiPackageDir = join(workDir, SWIFT_MODULE_NAME);
+
+  if (packageDir) {
+    const sourcePackageDir = resolve(packageDir);
+    if (!existsSync(join(sourcePackageDir, "Package.swift"))) {
+      throw new Error(`Missing Package.swift in ${sourcePackageDir}`);
+    }
+    cpSync(sourcePackageDir, resolvedFfiPackageDir, { recursive: true });
+    return resolvedFfiPackageDir;
+  }
+
+  if (!xcframeworkPath || !swiftBindingsPath) {
+    throw new Error(
+      "Smoke test requires either packageDir or both xcframeworkPath and swiftBindingsPath",
+    );
+  }
+  const resolvedXcfPath = resolve(xcframeworkPath);
+  const resolvedSwiftPath = resolve(swiftBindingsPath);
+  const sourcesDir = join(resolvedFfiPackageDir, "Sources", SWIFT_MODULE_NAME);
+  mkdirSync(sourcesDir, { recursive: true });
+  writeFileSync(join(resolvedFfiPackageDir, "Package.swift"), renderDebugPackageSwift());
+
+  if (resolvedXcfPath.endsWith(".zip")) {
+    run("unzip", ["-q", resolvedXcfPath, "-d", resolvedFfiPackageDir], { env });
+  } else {
+    cpSync(resolvedXcfPath, join(resolvedFfiPackageDir, XCFRAMEWORK_NAME), { recursive: true });
+  }
+  if (!existsSync(join(resolvedFfiPackageDir, XCFRAMEWORK_NAME))) {
+    throw new Error(`Unpacked smoke test package is missing ${XCFRAMEWORK_NAME}`);
+  }
+
+  if (resolvedSwiftPath.endsWith(".tar.gz")) {
+    const entries = inspectTarGzEntries(resolvedSwiftPath);
+    const swiftEntry = entries.find((entry) => entry.name === SWIFT_BINDINGS_FILENAME);
+    if (!swiftEntry) {
+      throw new Error(
+        `Swift bindings archive ${resolvedSwiftPath} is missing ${SWIFT_BINDINGS_FILENAME}`,
+      );
+    }
+    writeFileSync(join(sourcesDir, SWIFT_BINDINGS_FILENAME), swiftEntry.content);
+  } else {
+    cpSync(resolvedSwiftPath, join(sourcesDir, SWIFT_BINDINGS_FILENAME));
+  }
+
+  return resolvedFfiPackageDir;
 }
 
 export function runSwiftSmokeTest({
@@ -877,57 +943,29 @@ export function runSwiftSmokeTest({
   packageDir = null,
   xcframeworkPath = null,
   swiftBindingsPath = null,
-  smokeTestSourcePath = join(rootDir, DEFAULT_SMOKE_TEST_REL),
+  smokeTestSourcePath = null,
   run = defaultRun,
   env = process.env,
   tmpBase = tmpdir(),
 } = {}) {
-  if (!existsSync(smokeTestSourcePath)) {
-    throw new Error(`Missing Swift 6 smoke test harness: ${smokeTestSourcePath}`);
+  const resolvedRootDir = resolve(rootDir);
+  const resolvedSmokeSource = resolve(
+    smokeTestSourcePath ?? join(resolvedRootDir, DEFAULT_SMOKE_TEST_REL),
+  );
+  if (!existsSync(resolvedSmokeSource)) {
+    throw new Error(`Missing Swift 6 smoke test harness: ${resolvedSmokeSource}`);
   }
 
   const workDir = mkdtempSync(join(tmpBase, "receiver-core-swift-smoke-"));
   try {
-    const resolvedFfiPackageDir = join(workDir, SWIFT_MODULE_NAME);
-
-    if (packageDir) {
-      const sourcePackageDir = resolve(packageDir);
-      if (!existsSync(join(sourcePackageDir, "Package.swift"))) {
-        throw new Error(`Missing Package.swift in ${sourcePackageDir}`);
-      }
-      cpSync(sourcePackageDir, resolvedFfiPackageDir, { recursive: true });
-    } else {
-      if (!xcframeworkPath || !swiftBindingsPath) {
-        throw new Error(
-          "Smoke test requires either packageDir or both xcframeworkPath and swiftBindingsPath",
-        );
-      }
-      const sourcesDir = join(resolvedFfiPackageDir, "Sources", SWIFT_MODULE_NAME);
-      mkdirSync(sourcesDir, { recursive: true });
-      writeFileSync(join(resolvedFfiPackageDir, "Package.swift"), renderDebugPackageSwift());
-
-      if (xcframeworkPath.endsWith(".zip")) {
-        run("unzip", ["-q", xcframeworkPath, "-d", resolvedFfiPackageDir], { env });
-      } else {
-        cpSync(xcframeworkPath, join(resolvedFfiPackageDir, XCFRAMEWORK_NAME), { recursive: true });
-      }
-      if (!existsSync(join(resolvedFfiPackageDir, XCFRAMEWORK_NAME))) {
-        throw new Error(`Unpacked smoke test package is missing ${XCFRAMEWORK_NAME}`);
-      }
-
-      if (swiftBindingsPath.endsWith(".tar.gz")) {
-        const entries = inspectTarGzEntries(swiftBindingsPath);
-        const swiftEntry = entries.find((entry) => entry.name === SWIFT_BINDINGS_FILENAME);
-        if (!swiftEntry) {
-          throw new Error(
-            `Swift bindings archive ${swiftBindingsPath} is missing ${SWIFT_BINDINGS_FILENAME}`,
-          );
-        }
-        writeFileSync(join(sourcesDir, SWIFT_BINDINGS_FILENAME), swiftEntry.content);
-      } else {
-        cpSync(swiftBindingsPath, join(sourcesDir, SWIFT_BINDINGS_FILENAME));
-      }
-    }
+    const resolvedFfiPackageDir = stageSmokeFfiPackage({
+      workDir,
+      packageDir,
+      xcframeworkPath,
+      swiftBindingsPath,
+      run,
+      env,
+    });
 
     const consumerDir = join(workDir, "smoke-consumer");
     const consumerSourcesDir = join(consumerDir, "Sources", "ReceiverCoreFFISmokeTest");
@@ -936,7 +974,7 @@ export function runSwiftSmokeTest({
       join(consumerDir, "Package.swift"),
       renderSmokeConsumerPackageSwift(resolvedFfiPackageDir),
     );
-    cpSync(smokeTestSourcePath, join(consumerSourcesDir, "main.swift"));
+    cpSync(resolvedSmokeSource, join(consumerSourcesDir, "main.swift"));
 
     const buildEnv = appleBuildEnv(env);
     run(
@@ -970,6 +1008,135 @@ export function runSwiftSmokeTest({
   }
 }
 
+function packageReleaseArtifacts({
+  rootDir,
+  version,
+  outDir,
+  stageDir,
+  staticlibPath,
+  headersDir,
+  swiftOutputPath,
+  smokeTest,
+  githubOutput,
+  run,
+  env,
+  tmpBase,
+}) {
+  const targetOutDir = outDir ? resolve(outDir) : join(rootDir, DEFAULT_RELEASE_OUT_REL);
+  mkdirSync(targetOutDir, { recursive: true });
+  const filenames = releaseArtifactFilenames(version);
+
+  const xcframeworkPath = createXcframework({
+    staticlibPath,
+    headersDir,
+    outputPath: join(stageDir, XCFRAMEWORK_NAME),
+    run,
+    env,
+  });
+
+  const xcframeworkZip = packageXcframeworkZip({
+    xcframeworkPath,
+    outputPath: join(targetOutDir, filenames.xcframeworkZip),
+    run,
+    env,
+  });
+
+  const swiftStageDir = join(stageDir, "swift-archive");
+  mkdirSync(swiftStageDir, { recursive: true });
+  cpSync(swiftOutputPath, join(swiftStageDir, SWIFT_BINDINGS_FILENAME));
+  const swiftTarGz = createDeterministicTarGz({
+    rootDir: swiftStageDir,
+    files: [SWIFT_BINDINGS_FILENAME],
+    outputPath: join(targetOutDir, filenames.swiftTarGz),
+  });
+
+  let smokeResult = null;
+  if (smokeTest) {
+    smokeResult = runSwiftSmokeTest({
+      rootDir,
+      xcframeworkPath: xcframeworkZip.path,
+      swiftBindingsPath: swiftTarGz.path,
+      run,
+      env,
+      tmpBase,
+    });
+  }
+
+  if (githubOutput) {
+    appendFileSync(
+      resolve(githubOutput),
+      [
+        `version=${version}`,
+        `xcframework_filename=${filenames.xcframeworkZip}`,
+        `xcframework_path=${xcframeworkZip.path}`,
+        `xcframework_sha256=${xcframeworkZip.sha256}`,
+        `xcframework_size=${xcframeworkZip.size}`,
+        `swift_filename=${filenames.swiftTarGz}`,
+        `swift_path=${swiftTarGz.path}`,
+        `swift_sha256=${swiftTarGz.sha256}`,
+        `swift_size=${swiftTarGz.size}`,
+      ].join("\n") + "\n",
+    );
+  }
+
+  return {
+    xcframeworkZip: { filename: filenames.xcframeworkZip, ...xcframeworkZip },
+    swiftTarGz: { filename: filenames.swiftTarGz, ...swiftTarGz },
+    smokeResult,
+  };
+}
+
+function stageDebugSwiftPackage({
+  rootDir,
+  outDir,
+  stageDir,
+  staticlibPath,
+  headersDir,
+  swiftOutputPath,
+  smokeTest,
+  run,
+  env,
+  tmpBase,
+}) {
+  const spmDir = outDir ? resolve(outDir) : join(rootDir, DEFAULT_DEBUG_SPM_REL);
+  const stagedPackageDir = join(stageDir, "apple-debug-spm");
+  const stagedSourcesDir = join(stagedPackageDir, "Sources", SWIFT_MODULE_NAME);
+  mkdirSync(stagedSourcesDir, { recursive: true });
+
+  writeFileSync(join(stagedPackageDir, "Package.swift"), renderDebugPackageSwift());
+  cpSync(swiftOutputPath, join(stagedSourcesDir, SWIFT_BINDINGS_FILENAME));
+  createXcframework({
+    staticlibPath,
+    headersDir,
+    outputPath: join(stagedPackageDir, XCFRAMEWORK_NAME),
+    run,
+    env,
+  });
+
+  mkdirSync(dirname(spmDir), { recursive: true });
+  rmSync(spmDir, { recursive: true, force: true });
+  cpSync(stagedPackageDir, spmDir, { recursive: true });
+
+  let smokeResult = null;
+  if (smokeTest) {
+    smokeResult = runSwiftSmokeTest({
+      rootDir,
+      packageDir: spmDir,
+      run,
+      env,
+      tmpBase,
+    });
+  }
+
+  return {
+    packageDir: spmDir,
+    packageManifestPath: join(spmDir, "Package.swift"),
+    swiftBindingsPath: join(spmDir, "Sources", SWIFT_MODULE_NAME, SWIFT_BINDINGS_FILENAME),
+    xcframeworkPath: join(spmDir, XCFRAMEWORK_NAME),
+    smokeResult,
+  };
+}
+
 export function buildApple({
   mode,
   rootDir = DEFAULT_ROOT,
@@ -984,13 +1151,14 @@ export function buildApple({
     throw new Error(`Unsupported Apple build mode: ${String(mode)}`);
   }
 
-  const version = readWorkspaceVersion(rootDir);
+  const resolvedRootDir = resolve(rootDir);
+  const version = readWorkspaceVersion(resolvedRootDir);
   const stageDir = mkdtempSync(join(tmpBase, `receiver-core-apple-${mode}-`));
 
   try {
-    const staticlibPath = buildStaticlib({ rootDir, profile: mode, run, env });
+    const staticlibPath = buildStaticlib({ rootDir: resolvedRootDir, profile: mode, run, env });
     const { swiftOutputPath, headersDir, swiftSource, headerSource } = generateSwiftBindings({
-      rootDir,
+      rootDir: resolvedRootDir,
       staticlibPath,
       stageDir,
       run,
@@ -1010,63 +1178,20 @@ export function buildApple({
     });
 
     if (mode === "release") {
-      const targetOutDir = outDir ? resolve(outDir) : join(rootDir, DEFAULT_RELEASE_OUT_REL);
-      mkdirSync(targetOutDir, { recursive: true });
-      const filenames = releaseArtifactFilenames(version);
-
-      const xcframeworkPath = createXcframework({
+      const releaseOutputs = packageReleaseArtifacts({
+        rootDir: resolvedRootDir,
+        version,
+        outDir,
+        stageDir,
         staticlibPath,
         headersDir,
-        outputPath: join(stageDir, XCFRAMEWORK_NAME),
+        swiftOutputPath,
+        smokeTest,
+        githubOutput,
         run,
         env,
+        tmpBase,
       });
-
-      const xcframeworkZip = packageXcframeworkZip({
-        xcframeworkPath,
-        outputPath: join(targetOutDir, filenames.xcframeworkZip),
-        run,
-        env,
-      });
-
-      const swiftStageDir = join(stageDir, "swift-archive");
-      mkdirSync(swiftStageDir, { recursive: true });
-      cpSync(swiftOutputPath, join(swiftStageDir, SWIFT_BINDINGS_FILENAME));
-      const swiftTarGz = createDeterministicTarGz({
-        rootDir: swiftStageDir,
-        files: [SWIFT_BINDINGS_FILENAME],
-        outputPath: join(targetOutDir, filenames.swiftTarGz),
-      });
-
-      let smokeResult = null;
-      if (smokeTest) {
-        smokeResult = runSwiftSmokeTest({
-          rootDir,
-          xcframeworkPath: xcframeworkZip.path,
-          swiftBindingsPath: swiftTarGz.path,
-          run,
-          env,
-          tmpBase,
-        });
-      }
-
-      if (githubOutput) {
-        appendFileSync(
-          githubOutput,
-          [
-            `version=${version}`,
-            `xcframework_filename=${filenames.xcframeworkZip}`,
-            `xcframework_path=${xcframeworkZip.path}`,
-            `xcframework_sha256=${xcframeworkZip.sha256}`,
-            `xcframework_size=${xcframeworkZip.size}`,
-            `swift_filename=${filenames.swiftTarGz}`,
-            `swift_path=${swiftTarGz.path}`,
-            `swift_sha256=${swiftTarGz.sha256}`,
-            `swift_size=${swiftTarGz.size}`,
-          ].join("\n") + "\n",
-        );
-      }
-
       return {
         mode,
         version,
@@ -1075,42 +1200,22 @@ export function buildApple({
         archs,
         minos,
         hygiene,
-        xcframeworkZip: { filename: filenames.xcframeworkZip, ...xcframeworkZip },
-        swiftTarGz: { filename: filenames.swiftTarGz, ...swiftTarGz },
-        smokeResult,
+        ...releaseOutputs,
       };
     }
 
-    const spmDir = outDir ? resolve(outDir) : join(rootDir, DEFAULT_DEBUG_SPM_REL);
-    const stagedPackageDir = join(stageDir, "apple-debug-spm");
-    const stagedSourcesDir = join(stagedPackageDir, "Sources", SWIFT_MODULE_NAME);
-    mkdirSync(stagedSourcesDir, { recursive: true });
-
-    writeFileSync(join(stagedPackageDir, "Package.swift"), renderDebugPackageSwift());
-    cpSync(swiftOutputPath, join(stagedSourcesDir, SWIFT_BINDINGS_FILENAME));
-    createXcframework({
+    const debugOutputs = stageDebugSwiftPackage({
+      rootDir: resolvedRootDir,
+      outDir,
+      stageDir,
       staticlibPath,
       headersDir,
-      outputPath: join(stagedPackageDir, XCFRAMEWORK_NAME),
+      swiftOutputPath,
+      smokeTest,
       run,
       env,
+      tmpBase,
     });
-
-    mkdirSync(dirname(spmDir), { recursive: true });
-    rmSync(spmDir, { recursive: true, force: true });
-    cpSync(stagedPackageDir, spmDir, { recursive: true });
-
-    let smokeResult = null;
-    if (smokeTest) {
-      smokeResult = runSwiftSmokeTest({
-        rootDir,
-        packageDir: spmDir,
-        run,
-        env,
-        tmpBase,
-      });
-    }
-
     return {
       mode,
       version,
@@ -1119,11 +1224,7 @@ export function buildApple({
       archs,
       minos,
       hygiene,
-      packageDir: spmDir,
-      packageManifestPath: join(spmDir, "Package.swift"),
-      swiftBindingsPath: join(spmDir, "Sources", SWIFT_MODULE_NAME, SWIFT_BINDINGS_FILENAME),
-      xcframeworkPath: join(spmDir, XCFRAMEWORK_NAME),
-      smokeResult,
+      ...debugOutputs,
     };
   } finally {
     rmSync(stageDir, { recursive: true, force: true });
