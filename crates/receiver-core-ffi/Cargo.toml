@@ -8,9 +8,29 @@ rust-version.workspace = true
 [lib]
 crate-type = ["staticlib", "rlib"]
 
+[features]
+bindgen-cli = ["uniffi/cli"]
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bin/uniffi-bindgen.rs"
+required-features = ["bindgen-cli"]
+
+[[bin]]
+name = "uniffi-bindgen-swift"
+path = "src/bin/uniffi-bindgen-swift.rs"
+required-features = ["bindgen-cli"]
+
 [dependencies]
+qrcode = { version = "0.14", default-features = false }
 receiver-core = { workspace = true }
+thiserror = "2"
+time = "0.3"
 uniffi = "0.33"
+zeroize = "1"
+
+[dev-dependencies]
+tempfile = "3"
 
 [lints]
 workspace = true

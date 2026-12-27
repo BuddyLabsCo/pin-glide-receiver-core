@@ -43,7 +43,7 @@ pub use registration::{
     ReceiverRegistration, RegistrationSnapshot, RegistrationStatus, SenderDevice, SenderNameError,
 };
 pub use service::{
-    CreateError, Service,
+    CreateError, Service, ValidationError,
     delivery::{Connectivity, ConnectivitySource},
 };
 pub use settings::{CustomModel, ModelSource, SettingsSnapshot};
