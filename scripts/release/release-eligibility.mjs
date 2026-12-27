@@ -1,20 +1,19 @@
 import { execFileSync } from "node:child_process";
-import { appendFileSync, readFileSync } from "node:fs";
-import { join } from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { appendFileSync } from "node:fs";
+import { pathToFileURL } from "node:url";
 import {
+  DEFAULT_ROOT,
   LOCKFILE,
+  REPOSITORY_PATTERN,
   RUST_TOOLCHAIN,
   SERVICE_LOCK,
+  defaultReadFromRoot,
   readRustToolchain,
   readServiceContract,
   readUniffiVersion,
   requireCommitSha,
   verifyWorkspaceVersion,
 } from "./release-metadata.mjs";
-
-const DEFAULT_ROOT = fileURLToPath(new URL("../../", import.meta.url));
-const REPOSITORY_PATTERN = /^[\w.-]+\/[\w.-]+$/;
 
 export function isAuthorizedReleasePull(pr, repository, commit) {
   if (!pr || typeof pr !== "object") return false;
@@ -106,17 +105,6 @@ function defaultListCommitPulls(repository, commit) {
   );
   const pages = JSON.parse(raw);
   return Array.isArray(pages) ? pages.flat() : [];
-}
-
-function defaultReadFromRoot(rootDir) {
-  return (relPath) => {
-    try {
-      return readFileSync(join(rootDir, relPath), "utf8");
-    } catch (error) {
-      if (error.code === "ENOENT") return null;
-      throw error;
-    }
-  };
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

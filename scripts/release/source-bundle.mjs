@@ -13,11 +13,15 @@ import {
   rmSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, posix, relative, resolve } from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
-import { ROOT_MANIFEST, requireVersion, workspacePackageSection } from "./release-metadata.mjs";
-
-const DEFAULT_ROOT = fileURLToPath(new URL("../../", import.meta.url));
+import { dirname, join, relative, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
+import {
+  DEFAULT_ROOT,
+  ROOT_MANIFEST,
+  requireOptionValue,
+  requireVersion,
+  workspacePackageSection,
+} from "./release-metadata.mjs";
 
 export const CONTRACTED_FILES = [
   "Cargo.toml",
@@ -50,6 +54,10 @@ function compareByteOrder(left, right) {
 
 function normalizePosix(relPath) {
   return relPath.split("\\").join("/");
+}
+
+function stripSingleLeadingDotSlash(relPath) {
+  return relPath.startsWith("./") ? relPath.slice(2) : relPath;
 }
 
 function assertSafeRelativePath(relPath) {
@@ -148,9 +156,11 @@ export function collectContractedFiles(rootDir = DEFAULT_ROOT) {
 }
 
 export function validateBundleEntries(entries) {
-  const normalized = entries.map((entry) => assertSafeRelativePath(entry.replace(/^\.\//, "")));
-  const entrySet = new Set(normalized);
-  if (entrySet.size !== normalized.length) {
+  const validated = entries.map((entry) =>
+    assertSafeRelativePath(stripSingleLeadingDotSlash(entry)),
+  );
+  const entrySet = new Set(validated);
+  if (entrySet.size !== validated.length) {
     throw new Error("Core Source Bundle contains duplicate entries");
   }
 
@@ -162,12 +172,12 @@ export function validateBundleEntries(entries) {
 
   for (const requiredDir of [...CONTRACTED_DIRECTORIES, ...REQUIRED_STABLE_DIRECTORIES]) {
     const prefix = `${requiredDir}/`;
-    if (!normalized.some((entry) => entry.startsWith(prefix))) {
+    if (!validated.some((entry) => entry.startsWith(prefix))) {
       throw new Error(`Core Source Bundle is missing required directory contents: ${requiredDir}/`);
     }
   }
 
-  for (const entry of normalized) {
+  for (const entry of validated) {
     const allowed =
       CONTRACTED_FILES.includes(entry) ||
       CONTRACTED_DIRECTORIES.some((dir) => entry.startsWith(`${dir}/`));
@@ -176,7 +186,7 @@ export function validateBundleEntries(entries) {
     }
   }
 
-  return normalized;
+  return validated;
 }
 
 export async function createDeterministicTarGz({ rootDir, files, outputPath }) {
@@ -229,6 +239,14 @@ export async function createDeterministicTarGz({ rootDir, files, outputPath }) {
         outStream.destroy();
         rejectPromise(error);
       };
+
+      const ignoreEpipeOrFail = (error) => {
+        if (error?.code === "EPIPE") return;
+        fail(error);
+      };
+
+      tarProc.stdin.on("error", ignoreEpipeOrFail);
+      gzipProc.stdin.on("error", ignoreEpipeOrFail);
 
       tarProc.stderr.setEncoding("utf8");
       tarProc.stderr.on("data", (chunk) => {
@@ -314,9 +332,24 @@ export function listTarEntries(archivePath, run = defaultRun) {
   const output = run("tar", ["-tzf", archivePath]);
   return output
     .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter(Boolean)
-    .map((line) => posix.normalize(line.replace(/^\.\//, "")));
+    .filter((line) => line.length > 0);
+}
+
+function assertRegularFileArchiveEntries(archivePath, expectedCount, run = defaultRun) {
+  const verboseOutput = run("tar", ["-tvzf", archivePath], {
+    env: { ...process.env, LC_ALL: "C", TZ: "UTC" },
+  });
+  const lines = verboseOutput.split(/\r?\n/).filter((line) => line.length > 0);
+  if (lines.length !== expectedCount) {
+    throw new Error(
+      `Archive entry count mismatch between listing (${expectedCount}) and metadata (${lines.length})`,
+    );
+  }
+  for (const line of lines) {
+    if (!line.startsWith("-")) {
+      throw new Error(`Core Source Bundle contains non-regular-file entry: ${line}`);
+    }
+  }
 }
 
 export function verifySourceBundle({
@@ -330,8 +363,9 @@ export function verifySourceBundle({
   if (!existsSync(resolvedArchive)) {
     throw new Error(`Core Source Bundle not found: ${resolvedArchive}`);
   }
-  const entries = listTarEntries(resolvedArchive, run);
-  validateBundleEntries(entries);
+  const rawEntries = listTarEntries(resolvedArchive, run);
+  assertRegularFileArchiveEntries(resolvedArchive, rawEntries.length, run);
+  const entries = validateBundleEntries(rawEntries);
 
   const extractDir = mkdtempSync(join(tmpBase, "receiver-core-source-verify-"));
   try {
@@ -350,7 +384,7 @@ export function verifySourceBundle({
   }
 }
 
-function parseCliArgs(argv) {
+export function parseCliArgs(argv) {
   const [command, ...rest] = argv;
   const parsed = {
     command,
@@ -364,14 +398,27 @@ function parseCliArgs(argv) {
   };
   for (let index = 0; index < rest.length; index += 1) {
     const arg = rest[index];
-    if (arg === "--root") parsed.rootDir = resolve(rest[++index]);
-    else if (arg === "--output") parsed.outputPath = resolve(rest[++index]);
-    else if (arg === "--out-dir") parsed.outDir = resolve(rest[++index]);
-    else if (arg === "--verify") parsed.verify = true;
-    else if (arg === "--test") parsed.runTests = true;
-    else if (arg === "--github-output") parsed.githubOutput = rest[++index];
-    else if (arg.startsWith("-")) throw new Error(`Unknown option: ${arg}`);
-    else parsed.positional.push(arg);
+    if (arg === "--root") {
+      parsed.rootDir = resolve(requireOptionValue(rest, index, "--root"));
+      index += 1;
+    } else if (arg === "--output") {
+      parsed.outputPath = resolve(requireOptionValue(rest, index, "--output"));
+      index += 1;
+    } else if (arg === "--out-dir") {
+      parsed.outDir = resolve(requireOptionValue(rest, index, "--out-dir"));
+      index += 1;
+    } else if (arg === "--github-output") {
+      parsed.githubOutput = requireOptionValue(rest, index, "--github-output");
+      index += 1;
+    } else if (arg === "--verify") {
+      parsed.verify = true;
+    } else if (arg === "--test") {
+      parsed.runTests = true;
+    } else if (arg.startsWith("-")) {
+      throw new Error(`Unknown option: ${arg}`);
+    } else {
+      parsed.positional.push(arg);
+    }
   }
   return parsed;
 }

@@ -1,3 +1,10 @@
+import { readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+
+export const DEFAULT_ROOT = fileURLToPath(new URL("../../", import.meta.url));
+export const REPOSITORY_PATTERN = /^[\w.-]+\/[\w.-]+$/;
+
 export const ROOT_MANIFEST = "Cargo.toml";
 export const LOCKFILE = "Cargo.lock";
 export const CHANGELOG = "CHANGELOG.md";
@@ -11,6 +18,31 @@ export const VERIFIED_CANDIDATE_MARKER = "\n\n<!-- verified-candidate: ";
 
 const STABLE_SEMVER = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
 const FULL_SHA = /^[0-9a-f]{40}$/;
+
+export function defaultReadFromRoot(rootDir = DEFAULT_ROOT) {
+  return (relPath) => {
+    try {
+      return readFileSync(join(rootDir, relPath), "utf8");
+    } catch (error) {
+      if (error.code === "ENOENT") return null;
+      throw error;
+    }
+  };
+}
+
+export function defaultWriteFromRoot(rootDir = DEFAULT_ROOT) {
+  return (relPath, content) => {
+    writeFileSync(join(rootDir, relPath), content);
+  };
+}
+
+export function requireOptionValue(argv, index, optionName) {
+  const value = argv[index + 1];
+  if (value === undefined || value === "" || value.startsWith("-")) {
+    throw new Error(`Missing value for option ${optionName}`);
+  }
+  return value;
+}
 
 export function isStableVersion(version) {
   return typeof version === "string" && STABLE_SEMVER.test(version);
@@ -28,6 +60,18 @@ export function requireCommitSha(sha, label = "commit SHA") {
     throw new Error(`Expected 40-character lowercase ${label}, found ${String(sha)}`);
   }
   return sha;
+}
+
+export function validateServiceContract(contract, label = SERVICE_LOCK) {
+  const { repository, tag, commit } = contract ?? {};
+  if (typeof repository !== "string" || !REPOSITORY_PATTERN.test(repository)) {
+    throw new Error(`Invalid service contract repository in ${label}`);
+  }
+  if (typeof tag !== "string" || !tag.trim()) {
+    throw new Error(`Invalid service contract tag in ${label}`);
+  }
+  requireCommitSha(commit, `service contract commit in ${label}`);
+  return { repository, tag, commit };
 }
 
 export function compareVersions(left, right) {
@@ -143,15 +187,7 @@ export function readServiceContract(serviceLockText, file = SERVICE_LOCK) {
   } catch (error) {
     throw new Error(`Invalid JSON in ${file}: ${error.message}`);
   }
-  const { repository, tag, commit } = parsed ?? {};
-  if (typeof repository !== "string" || !/^[\w.-]+\/[\w.-]+$/.test(repository)) {
-    throw new Error(`Invalid service contract repository in ${file}`);
-  }
-  if (typeof tag !== "string" || !tag.trim()) {
-    throw new Error(`Invalid service contract tag in ${file}`);
-  }
-  requireCommitSha(commit, `service contract commit in ${file}`);
-  return { repository, tag, commit };
+  return validateServiceContract(parsed, file);
 }
 
 export function extractChangelogNotes(changelogText, version) {

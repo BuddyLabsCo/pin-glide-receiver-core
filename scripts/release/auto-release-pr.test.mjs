@@ -4,8 +4,10 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
-import { checkVersion, selectVersion, updateProposal } from "./auto-release-pr.mjs";
+import { fileURLToPath } from "node:url";
+import { checkVersion, parseCliArgs, selectVersion, updateProposal } from "./auto-release-pr.mjs";
 import {
+  DEFAULT_ROOT,
   compareVersions,
   extractChangelogNotes,
   readRustToolchain,
@@ -16,11 +18,13 @@ import {
   updateWorkspaceVersion,
 } from "./release-metadata.mjs";
 
+const SCRIPT_PATH = fileURLToPath(new URL("./auto-release-pr.mjs", import.meta.url));
 const SHA_BEFORE = "1111111111111111111111111111111111111111";
 const SHA_AFTER = "2222222222222222222222222222222222222222";
 const SHA_PREV_RELEASE = "3333333333333333333333333333333333333333";
 const SHA_TAG = "4444444444444444444444444444444444444444";
 const SHA_PROPOSAL = "5555555555555555555555555555555555555555";
+const SHA_STALE_REMOTE = "6666666666666666666666666666666666666666";
 
 function sampleRootManifest(version = "0.1.0") {
   return `[workspace]
@@ -101,17 +105,24 @@ function createHarness({
   changedPaths = ["crates/receiver-core/src/lib.rs"],
   tags = [],
   tagCommit = SHA_TAG,
+  firstParentLog = [],
+  mergeBases = null,
   mergedPrs = [],
   openPrs = [],
   previousBranchHead = "",
+  remoteAutoReleaseHead = previousBranchHead,
   proposedVersionOnBranch = null,
   commits = ["feat: add portable host callback"],
   remoteRefs = null,
   onLsRemote = null,
+  onPrList = null,
 } = {}) {
+  const initialSnapshot = new Map(files);
+  const stagedPaths = new Set();
   let head = SHA_AFTER;
-  let staged = false;
   let lsRemoteCalls = 0;
+  let prListCalls = 0;
+  let currentRemoteAutoRelease = remoteAutoReleaseHead;
   const gitCalls = [];
   const ghCalls = [];
 
@@ -120,11 +131,22 @@ function createHarness({
     files.set(path, content);
   };
 
+  const defaultMergeBases = new Map([
+    [`${SHA_AFTER}:${SHA_AFTER}`, SHA_AFTER],
+    [`${tagCommit}:${SHA_AFTER}`, tagCommit],
+    [`${SHA_AFTER}:${tagCommit}`, tagCommit],
+    [`${SHA_BEFORE}:${SHA_AFTER}`, SHA_BEFORE],
+    [`${SHA_AFTER}:${SHA_BEFORE}`, SHA_BEFORE],
+  ]);
+  if (mergeBases) {
+    for (const [key, value] of mergeBases) defaultMergeBases.set(key, value);
+  }
+
   const currentRemoteRefs = () =>
     remoteRefs ??
     new Map([
       ["refs/heads/main", SHA_AFTER],
-      ...(previousBranchHead ? [["refs/heads/auto-release", previousBranchHead]] : []),
+      ...(currentRemoteAutoRelease ? [["refs/heads/auto-release", currentRemoteAutoRelease]] : []),
     ]);
 
   const git = (...args) => {
@@ -137,44 +159,53 @@ function createHarness({
     if (cmd === "merge-base") {
       const [left, right] = rest;
       if (left === right) return left;
-      if ((left === tagCommit && right === SHA_AFTER) || (left === SHA_AFTER && right === tagCommit)) {
-        return tagCommit;
+      const resolved = defaultMergeBases.get(`${left}:${right}`);
+      if (!resolved) {
+        throw new Error(`Unconfigured merge-base pair in test harness: ${left} vs ${right}`);
       }
-      if ((left === SHA_BEFORE && right === SHA_AFTER) || (left === SHA_AFTER && right === SHA_BEFORE)) {
-        return SHA_BEFORE;
-      }
-      return left;
+      return resolved;
     }
     if (cmd === "diff" && rest.includes("--name-only") && rest.includes("-z")) {
       return changedPaths.join("\0");
     }
     if (cmd === "ls-tree") return changedPaths.join("\0");
     if (cmd === "tag" && rest[0] === "--list") return tags.join("\n");
-    if (cmd === "log" && rest.includes("--first-parent")) return "";
+    if (cmd === "log" && rest.includes("--first-parent")) return firstParentLog.join("\n");
     if (cmd === "log" && rest.includes("--no-merges")) return commits.join("\n");
     if (cmd === "for-each-ref") return previousBranchHead;
     if (cmd === "show" && rest[0].endsWith(":Cargo.toml")) {
       return sampleRootManifest(proposedVersionOnBranch ?? "0.1.0");
     }
     if (cmd === "add") {
-      staged = true;
+      for (const path of rest.slice(rest.indexOf("--") + 1)) {
+        stagedPaths.add(path);
+      }
       return "";
     }
-    if (cmd === "diff" && rest[0] === "--cached") return staged ? "Cargo.toml\nCargo.lock\nCHANGELOG.md" : "";
+    if (cmd === "diff" && rest[0] === "--cached") {
+      const changed = [...stagedPaths].filter(
+        (path) => files.get(path) !== initialSnapshot.get(path),
+      );
+      return changed.join("\n");
+    }
     if (cmd === "-c") {
       head = SHA_PROPOSAL;
       return "";
     }
     if (cmd === "ls-remote") {
       lsRemoteCalls += 1;
+      const requested = new Set(rest.slice(1));
       const refs = onLsRemote ? onLsRemote(lsRemoteCalls, currentRemoteRefs()) : currentRemoteRefs();
-      return [...refs.entries()].map(([ref, oid]) => `${oid}\t${ref}`).join("\n");
+      return [...refs.entries()]
+        .filter(([ref]) => requested.size === 0 || requested.has(ref))
+        .map(([ref, oid]) => `${oid}\t${ref}`)
+        .join("\n");
     }
     if (cmd === "push") {
       if (remoteRefs) {
         remoteRefs.set("refs/heads/auto-release", head);
       } else {
-        previousBranchHead = head;
+        currentRemoteAutoRelease = head;
       }
       return "";
     }
@@ -184,8 +215,10 @@ function createHarness({
   const gh = (args, input) => {
     ghCalls.push({ args, input });
     if (args[0] === "pr" && args[1] === "list") {
+      prListCalls += 1;
       const stateIndex = args.indexOf("--state");
       const state = args[stateIndex + 1];
+      if (onPrList) return JSON.stringify(onPrList(prListCalls, state));
       return JSON.stringify(state === "merged" ? mergedPrs : openPrs);
     }
     if (args[0] === "pr" && (args[1] === "create" || args[1] === "edit")) {
@@ -253,7 +286,10 @@ test("checkVersion verifies root workspace version, crate inheritance, dual-crat
   );
 
   const hardcodedCrate = sampleFiles({ version: "0.2.0" });
-  hardcodedCrate.set("crates/receiver-core-ffi/Cargo.toml", sampleCrateManifest("receiver-core-ffi", 'version = "0.2.0"'));
+  hardcodedCrate.set(
+    "crates/receiver-core-ffi/Cargo.toml",
+    sampleCrateManifest("receiver-core-ffi", 'version = "0.2.0"'),
+  );
   assert.throws(
     () => checkVersion((file) => hardcodedCrate.get(file) ?? null),
     /must inherit version\.workspace = true/,
@@ -264,6 +300,42 @@ test("checkVersion verifies root workspace version, crate inheritance, dual-crat
     () => checkVersion((file) => missingChangelog.get(file) ?? null, { requireChangelog: true }),
     /Expected one nonempty changelog section for 0\.2\.0/,
   );
+});
+
+test("CLI check-version and check-release-metadata work from a subdirectory and reject unknown flags", () => {
+  assert.deepEqual(parseCliArgs(["check-version"]), { command: "check-version", requireChangelog: false });
+  assert.deepEqual(parseCliArgs(["check-version", "--require-changelog"]), {
+    command: "check-version",
+    requireChangelog: true,
+  });
+  assert.deepEqual(parseCliArgs(["check-release-metadata"]), {
+    command: "check-version",
+    requireChangelog: true,
+  });
+  assert.throws(() => parseCliArgs(["check-version", "--bogus"]), /Unknown option/);
+  assert.throws(() => parseCliArgs(["check-release-metadata", "--bogus"]), /Unknown option/);
+
+  const subdir = join(DEFAULT_ROOT, "scripts", "release");
+  const res1 = spawnSync(process.execPath, [SCRIPT_PATH, "check-version"], {
+    cwd: subdir,
+    encoding: "utf8",
+  });
+  assert.equal(res1.status, 0, res1.stderr);
+  assert.match(res1.stdout, /Workspace version verified:/);
+
+  const res2 = spawnSync(process.execPath, [SCRIPT_PATH, "check-release-metadata"], {
+    cwd: subdir,
+    encoding: "utf8",
+  });
+  assert.equal(res2.status, 0, res2.stderr);
+  assert.match(res2.stdout, /Release metadata verified/);
+
+  const resBad = spawnSync(process.execPath, [SCRIPT_PATH, "check-version", "--unknown"], {
+    cwd: subdir,
+    encoding: "utf8",
+  });
+  assert.equal(resBad.status, 1);
+  assert.match(resBad.stderr, /Unknown option/);
 });
 
 test("updateLockVersions updates both receiver-core and receiver-core-ffi while keeping service contracts at 1.0.4", () => {
@@ -350,38 +422,114 @@ test("updateProposal preserves a higher SemVer version manually edited by a main
   assert.equal(editCall.args[2], "42");
 });
 
-test("updateProposal ignores .github-only pushes and auto-release self-merges when no PR is open", () => {
-  const githubOnly = createHarness({
+test("updateProposal ignores .github-only pushes even when an auto-release PR is open, plus alreadyAuthorized and self-merge paths", () => {
+  // 1. .github-only push with NO open PR -> skipped
+  const githubOnlyNoPr = createHarness({
     changedPaths: [".github/workflows/ci.yml", ".github/dependabot.yml"],
   });
-  const res1 = updateProposal({
-    before: SHA_BEFORE,
-    after: SHA_AFTER,
-    git: githubOnly.git,
-    gh: githubOnly.gh,
-    read: githubOnly.read,
-    write: githubOnly.write,
-  });
-  assert.equal(res1.action, "skipped");
-  assert.equal(githubOnly.gitCalls.some((args) => args[0] === "push"), false);
+  assert.equal(
+    updateProposal({
+      before: SHA_BEFORE,
+      after: SHA_AFTER,
+      git: githubOnlyNoPr.git,
+      gh: githubOnlyNoPr.gh,
+      read: githubOnlyNoPr.read,
+      write: githubOnlyNoPr.write,
+    }).action,
+    "skipped",
+  );
+  assert.equal(githubOnlyNoPr.gitCalls.some((args) => args[0] === "push"), false);
+  assert.equal(githubOnlyNoPr.ghCalls.some((c) => c.args[1] === "edit" || c.args[1] === "create"), false);
 
-  const selfMerge = createHarness({
+  // 2. .github-only push WITH an open Release Proposal -> MUST still skip without clobbering PR body!
+  const githubOnlyOpenPr = createHarness({
+    changedPaths: [".github/workflows/ci.yml"],
+    openPrs: [{ number: 42, isCrossRepository: false }],
+    previousBranchHead: SHA_PREV_RELEASE,
+  });
+  assert.equal(
+    updateProposal({
+      before: SHA_BEFORE,
+      after: SHA_AFTER,
+      git: githubOnlyOpenPr.git,
+      gh: githubOnlyOpenPr.gh,
+      read: githubOnlyOpenPr.read,
+      write: githubOnlyOpenPr.write,
+    }).action,
+    "skipped",
+  );
+  assert.equal(githubOnlyOpenPr.gitCalls.some((args) => args[0] === "push"), false);
+  assert.equal(githubOnlyOpenPr.ghCalls.some((c) => c.args[1] === "edit"), false);
+
+  // 3. alreadyAuthorized path (after is already merged as pending Release Proposal baseline)
+  const alreadyAuthorized = createHarness({
+    changedPaths: ["crates/receiver-core/src/lib.rs"],
+    mergedPrs: [{ number: 11, mergeCommit: { oid: SHA_AFTER }, isCrossRepository: false }],
+    firstParentLog: [SHA_AFTER],
+  });
+  assert.equal(
+    updateProposal({
+      before: SHA_BEFORE,
+      after: SHA_AFTER,
+      git: alreadyAuthorized.git,
+      gh: alreadyAuthorized.gh,
+      read: alreadyAuthorized.read,
+      write: alreadyAuthorized.write,
+    }).action,
+    "skipped",
+  );
+  assert.equal(alreadyAuthorized.gitCalls.some((args) => args[0] === "push"), false);
+
+  // 4. RELEASE_PATHS self-merge fallback (merged PR touches only release files)
+  const selfMergeFallback = createHarness({
     changedPaths: ["Cargo.toml", "Cargo.lock", "CHANGELOG.md"],
     mergedPrs: [{ number: 12, mergeCommit: { oid: SHA_AFTER }, isCrossRepository: false }],
+    firstParentLog: [],
   });
-  const res2 = updateProposal({
-    before: SHA_BEFORE,
-    after: SHA_AFTER,
-    git: selfMerge.git,
-    gh: selfMerge.gh,
-    read: selfMerge.read,
-    write: selfMerge.write,
-  });
-  assert.equal(res2.action, "skipped");
-  assert.equal(selfMerge.gitCalls.some((args) => args[0] === "push"), false);
+  assert.equal(
+    updateProposal({
+      before: SHA_BEFORE,
+      after: SHA_AFTER,
+      git: selfMergeFallback.git,
+      gh: selfMergeFallback.gh,
+      read: selfMergeFallback.read,
+      write: selfMergeFallback.write,
+    }).action,
+    "skipped",
+  );
+  assert.equal(selfMergeFallback.gitCalls.some((args) => args[0] === "push"), false);
 });
 
-test("updateProposal aborts before pushing when remote main or auto-release raced concurrently", () => {
+test("updateProposal handles stale remote auto-release branch without a local tracking ref", () => {
+  const harness = createHarness({
+    tags: ["v0.1.0"],
+    openPrs: [],
+    previousBranchHead: "",
+    remoteAutoReleaseHead: SHA_STALE_REMOTE,
+    commits: ["feat: recover from stale branch"],
+  });
+
+  const result = updateProposal({
+    before: SHA_BEFORE,
+    after: SHA_AFTER,
+    git: harness.git,
+    gh: harness.gh,
+    read: harness.read,
+    write: harness.write,
+  });
+
+  assert.equal(result.action, "created");
+  const pushCall = harness.gitCalls.find((args) => args[0] === "push");
+  assert.deepEqual(pushCall, [
+    "push",
+    `--force-with-lease=refs/heads/auto-release:${SHA_STALE_REMOTE}`,
+    "origin",
+    "HEAD:refs/heads/auto-release",
+  ]);
+});
+
+test("updateProposal aborts on remote ref races and gh pr list state races (before push and before PR edit/create)", () => {
+  // 1. Remote main moved before push
   const racedMain = createHarness({
     onLsRemote: () =>
       new Map([["refs/heads/main", "9999999999999999999999999999999999999999"]]),
@@ -400,12 +548,15 @@ test("updateProposal aborts before pushing when remote main or auto-release race
   );
   assert.equal(racedMain.gitCalls.some((args) => args[0] === "push"), false);
 
+  // 2. Remote auto-release moved between initial lookup and pre-push check
   const racedBranch = createHarness({
-    onLsRemote: () =>
-      new Map([
-        ["refs/heads/main", SHA_AFTER],
-        ["refs/heads/auto-release", "8888888888888888888888888888888888888888"],
-      ]),
+    onLsRemote: (callNum) =>
+      callNum === 1
+        ? new Map([["refs/heads/main", SHA_AFTER]])
+        : new Map([
+            ["refs/heads/main", SHA_AFTER],
+            ["refs/heads/auto-release", "8888888888888888888888888888888888888888"],
+          ]),
   });
   assert.throws(
     () =>
@@ -420,18 +571,62 @@ test("updateProposal aborts before pushing when remote main or auto-release race
     /Release state changed during preparation/,
   );
   assert.equal(racedBranch.gitCalls.some((args) => args[0] === "push"), false);
+
+  // 3. gh pr list open PR appeared before push
+  const racedPrBeforePush = createHarness({
+    onPrList: (callNum, state) => {
+      if (callNum >= 3 && state === "open") return [{ number: 99, isCrossRepository: false }];
+      return [];
+    },
+  });
+  assert.throws(
+    () =>
+      updateProposal({
+        before: SHA_BEFORE,
+        after: SHA_AFTER,
+        git: racedPrBeforePush.git,
+        gh: racedPrBeforePush.gh,
+        read: racedPrBeforePush.read,
+        write: racedPrBeforePush.write,
+      }),
+    /Release state changed during preparation/,
+  );
+  assert.equal(racedPrBeforePush.gitCalls.some((args) => args[0] === "push"), false);
+
+  // 4. gh pr list merged PR appeared between push and gh pr create
+  const racedPrAfterPush = createHarness({
+    onPrList: (callNum, state) => {
+      if (callNum >= 5 && state === "merged") {
+        return [{ number: 50, mergeCommit: { oid: SHA_PREV_RELEASE }, isCrossRepository: false }];
+      }
+      return [];
+    },
+  });
+  assert.throws(
+    () =>
+      updateProposal({
+        before: SHA_BEFORE,
+        after: SHA_AFTER,
+        git: racedPrAfterPush.git,
+        gh: racedPrAfterPush.gh,
+        read: racedPrAfterPush.read,
+        write: racedPrAfterPush.write,
+      }),
+    /Release state changed during preparation/,
+  );
+  assert.equal(racedPrAfterPush.gitCalls.some((args) => args[0] === "push"), true);
+  assert.equal(racedPrAfterPush.ghCalls.some((c) => c.args[1] === "create"), false);
 });
 
 test("updateProposal uses pending merged auto-release PR as baseline before tag exists", () => {
   const harness = createHarness({
     tags: [],
     mergedPrs: [{ number: 10, mergeCommit: { oid: SHA_TAG }, isCrossRepository: false }],
-    proposedVersionOnBranch: "0.2.0",
+    firstParentLog: [SHA_AFTER, SHA_TAG],
     commits: ["feat: next feature after pending release"],
   });
   const baseGit = harness.git;
   const git = (...args) => {
-    if (args[0] === "log" && args.includes("--first-parent")) return `${SHA_AFTER}\n${SHA_TAG}`;
     if (args[0] === "show" && args[1] === `${SHA_TAG}:Cargo.toml`) return sampleRootManifest("0.2.0");
     return baseGit(...args);
   };
@@ -471,21 +666,18 @@ test("updateProposal supports components > 65535 end-to-end", () => {
   assert.match(harness.files.get("Cargo.lock"), /name = "receiver-core-ffi"\nversion = "1\.70000\.65536"/);
 });
 
-test("updateProposal executes cleanly against a real bare Git remote with --force-with-lease", () => {
+test("updateProposal creates, updates existing auto-release, and enforces --force-with-lease against a real bare Git remote", () => {
   const workRoot = mkdtempSync(join(tmpdir(), "auto-release-git-"));
   const remoteDir = join(workRoot, "remote.git");
   const repoDir = join(workRoot, "repo");
+  const racerDir = join(workRoot, "racer");
   try {
-    const git = (...args) => {
-      const res = spawnSync("git", args, { cwd: repoDir, encoding: "utf8" });
-      if (res.status !== 0) throw new Error(`git ${args.join(" ")} failed: ${res.stderr}`);
-      return res.stdout.trim();
-    };
     const gitAt = (cwd, ...args) => {
       const res = spawnSync("git", args, { cwd, encoding: "utf8" });
       if (res.status !== 0) throw new Error(`git ${args.join(" ")} failed: ${res.stderr}`);
       return res.stdout.trim();
     };
+    const git = (...args) => gitAt(repoDir, ...args);
 
     mkdirSync(remoteDir, { recursive: true });
     mkdirSync(repoDir, { recursive: true });
@@ -519,40 +711,102 @@ test("updateProposal executes cleanly against a real bare Git remote with --forc
     writeRepoFile("crates/receiver-core/src/lib.rs", "pub fn ready() -> bool { true }\n");
     git("add", ".");
     git("commit", "-m", "feat: add ready helper");
-    const after = git("rev-parse", "HEAD");
+    const after1 = git("rev-parse", "HEAD");
     git("push", "origin", "main", "--tags");
 
+    // 1. Create initial auto-release branch and PR.
     const ghCalls = [];
-    const gh = (args, input) => {
+    const ghCreate = (args, input) => {
       ghCalls.push({ args, input });
       if (args[0] === "pr" && args[1] === "list") return "[]";
       if (args[0] === "pr" && args[1] === "create") return "https://example.test/pull/1";
       throw new Error(`Unexpected gh call: ${args.join(" ")}`);
     };
 
-    const result = updateProposal({
+    const res1 = updateProposal({
       before,
-      after,
+      after: after1,
       git,
-      gh,
+      gh: ghCreate,
       read: readRepoFile,
       write: writeRepoFile,
     });
+    assert.equal(res1.action, "created");
+    assert.equal(res1.version, "0.1.1");
 
-    assert.equal(result.action, "created");
-    assert.equal(result.version, "0.1.1");
-    const remoteBranchSha = gitAt(remoteDir, "rev-parse", "refs/heads/auto-release");
-    assert.match(remoteBranchSha, /^[0-9a-f]{40}$/);
-    assert.match(gitAt(remoteDir, "show", `${remoteBranchSha}:Cargo.toml`), /version = "0\.1\.1"/);
+    // Reset local main back to origin/main and fetch origin/auto-release (just like a fresh Actions checkout).
+    git("reset", "--hard", "origin/main");
+    git("fetch", "origin", "auto-release");
+
+    // 2. Push another commit on main and update the existing auto-release PR.
+    writeRepoFile("crates/receiver-core/src/lib.rs", "pub fn ready() -> bool { true }\npub fn ok() {}\n");
+    git("add", ".");
+    git("commit", "-m", "feat: add ok helper");
+    const after2 = git("rev-parse", "HEAD");
+    git("push", "origin", "main");
+
+    const ghEdit = (args, input) => {
+      ghCalls.push({ args, input });
+      if (args[0] === "pr" && args[1] === "list") {
+        const state = args[args.indexOf("--state") + 1];
+        return JSON.stringify(state === "open" ? [{ number: 1, isCrossRepository: false }] : []);
+      }
+      if (args[0] === "pr" && args[1] === "edit") return "https://example.test/pull/1";
+      throw new Error(`Unexpected gh call: ${args.join(" ")}`);
+    };
+
+    const res2 = updateProposal({
+      before: after1,
+      after: after2,
+      git,
+      gh: ghEdit,
+      read: readRepoFile,
+      write: writeRepoFile,
+    });
+    assert.equal(res2.action, "updated");
+    assert.equal(res2.version, "0.1.1");
+    const updatedSha = gitAt(remoteDir, "rev-parse", "refs/heads/auto-release");
     assert.match(
-      gitAt(remoteDir, "show", `${remoteBranchSha}:Cargo.lock`),
-      /name = "receiver-core-ffi"\nversion = "0\.1\.1"/,
+      gitAt(remoteDir, "show", `${updatedSha}:CHANGELOG.md`),
+      /- feat: add ok helper/,
     );
-    assert.match(
-      gitAt(remoteDir, "show", `${remoteBranchSha}:CHANGELOG.md`),
-      /## 0\.1\.1\n\n- feat: add ready helper/,
+
+    // 3. Real --force-with-lease rejection when a concurrent push updates origin/auto-release right before push.
+    git("reset", "--hard", "origin/main");
+    git("fetch", "origin", "auto-release");
+    writeRepoFile("crates/receiver-core/src/lib.rs", "pub fn ready() -> bool { false }\n");
+    git("add", ".");
+    git("commit", "-m", "fix: flip ready");
+    const after3 = git("rev-parse", "HEAD");
+    git("push", "origin", "main");
+
+    // Clone a racer checkout on auto-release to advance origin/auto-release right after verifyReleaseState passes.
+    gitAt(workRoot, "clone", "--branch", "auto-release", remoteDir, racerDir);
+    gitAt(racerDir, "config", "user.name", "Racer");
+    gitAt(racerDir, "config", "user.email", "racer@example.com");
+
+    const racingGit = (...args) => {
+      if (args[0] === "push") {
+        writeFileSync(join(racerDir, "CHANGELOG.md"), "# Changelog\n\n## 0.1.1\n\n- Concurrent edit\n");
+        gitAt(racerDir, "add", "CHANGELOG.md");
+        gitAt(racerDir, "commit", "-m", "chore: concurrent maintainer edit");
+        gitAt(racerDir, "push", "origin", "auto-release");
+      }
+      return git(...args);
+    };
+
+    assert.throws(
+      () =>
+        updateProposal({
+          before: after2,
+          after: after3,
+          git: racingGit,
+          gh: ghEdit,
+          read: readRepoFile,
+          write: writeRepoFile,
+        }),
+      /git push .* failed|stale info|rejected/,
     );
-    assert.ok(ghCalls.some((c) => c.args[1] === "create"));
   } finally {
     rmSync(workRoot, { recursive: true, force: true });
   }

@@ -64,12 +64,12 @@ version = "0.33.0"
   return (path) => map.get(path) ?? null;
 }
 
-function releasePull(overrides = {}) {
+// Pure GitHub REST `/commits/{sha}/pulls` payload (omits GraphQL-only `isCrossRepository`).
+function restReleasePull(overrides = {}) {
   return {
     number: 77,
     merged_at: "2026-12-27T12:00:00Z",
     merge_commit_sha: SHA,
-    isCrossRepository: false,
     base: { ref: "main", repo: { full_name: REPO } },
     head: { ref: "auto-release", repo: { full_name: REPO } },
     ...overrides,
@@ -87,12 +87,13 @@ function pushEnv(overrides = {}) {
   };
 }
 
-test("checkReleaseEligibility authorizes exact same-repo auto-release -> main merge and writes outputs", () => {
+test("checkReleaseEligibility authorizes exact same-repo auto-release -> main REST merge and deduplicates repeated pages", () => {
   let output = "";
   const result = checkReleaseEligibility({
     env: pushEnv(),
     commit: SHA,
-    listCommitPulls: () => [releasePull()],
+    // Duplicate PR #77 across pages should deduplicate cleanly to one authorized PR.
+    listCommitPulls: () => [restReleasePull(), restReleasePull()],
     read: validFiles(),
     writeOutput: (_, content) => {
       output += content;
@@ -112,14 +113,16 @@ test("checkReleaseEligibility authorizes exact same-repo auto-release -> main me
   );
 });
 
-test("checkReleaseEligibility marks cross-repo fork PRs, non-auto-release PRs, and non-merge SHAs ineligible", () => {
+test("checkReleaseEligibility marks cross-repo forks, wrong base/head refs, wrong base repo, and non-merge SHAs ineligible", () => {
   const cases = [
-    releasePull({ head: { ref: "auto-release", repo: { full_name: "attacker/pin-glide-receiver-core" } } }),
-    releasePull({ head: { ref: "auto-release", repo: null } }),
-    releasePull({ isCrossRepository: true }),
-    releasePull({ head: { ref: "feature/foo", repo: { full_name: REPO } } }),
-    releasePull({ merge_commit_sha: OTHER_SHA }),
-    releasePull({ merged_at: null }),
+    restReleasePull({ head: { ref: "auto-release", repo: { full_name: "attacker/pin-glide-receiver-core" } } }),
+    restReleasePull({ head: { ref: "auto-release", repo: null } }),
+    restReleasePull({ isCrossRepository: true }),
+    restReleasePull({ head: { ref: "feature/foo", repo: { full_name: REPO } } }),
+    restReleasePull({ base: { ref: "develop", repo: { full_name: REPO } } }),
+    restReleasePull({ base: { ref: "main", repo: { full_name: "other/pin-glide-receiver-core" } } }),
+    restReleasePull({ merge_commit_sha: OTHER_SHA }),
+    restReleasePull({ merged_at: null }),
   ];
 
   for (const pr of cases) {
@@ -139,13 +142,24 @@ test("checkReleaseEligibility marks cross-repo fork PRs, non-auto-release PRs, a
   }
 });
 
-test("checkReleaseEligibility fails loudly on wrong event, HEAD mismatch, lockfile drift, or missing changelog", () => {
+test("checkReleaseEligibility fails loudly on ambiguous PRs, wrong event, HEAD mismatch, lockfile drift, or missing changelog", () => {
+  assert.throws(
+    () =>
+      checkReleaseEligibility({
+        env: pushEnv(),
+        commit: SHA,
+        listCommitPulls: () => [restReleasePull({ number: 77 }), restReleasePull({ number: 78 })],
+        read: validFiles(),
+      }),
+    /Ambiguous release pull requests/,
+  );
+
   assert.throws(
     () =>
       checkReleaseEligibility({
         env: pushEnv({ GITHUB_EVENT_NAME: "pull_request" }),
         commit: SHA,
-        listCommitPulls: () => [releasePull()],
+        listCommitPulls: () => [restReleasePull()],
         read: validFiles(),
       }),
     /Unauthorized release event/,
@@ -156,7 +170,7 @@ test("checkReleaseEligibility fails loudly on wrong event, HEAD mismatch, lockfi
       checkReleaseEligibility({
         env: pushEnv({ GITHUB_REF: "refs/heads/feature" }),
         commit: SHA,
-        listCommitPulls: () => [releasePull()],
+        listCommitPulls: () => [restReleasePull()],
         read: validFiles(),
       }),
     /Unauthorized release event/,
@@ -167,7 +181,7 @@ test("checkReleaseEligibility fails loudly on wrong event, HEAD mismatch, lockfi
       checkReleaseEligibility({
         env: pushEnv(),
         commit: OTHER_SHA,
-        listCommitPulls: () => [releasePull()],
+        listCommitPulls: () => [restReleasePull()],
         read: validFiles(),
       }),
     /does not match GITHUB_SHA/,
@@ -178,8 +192,12 @@ test("checkReleaseEligibility fails loudly on wrong event, HEAD mismatch, lockfi
       checkReleaseEligibility({
         env: pushEnv(),
         commit: SHA,
-        listCommitPulls: () => [releasePull()],
-        read: validFiles({ version: "0.2.0", ffiLockVersion: "0.1.0", changelog: "# Changelog\n\n## 0.2.0\n\n- Changes\n" }),
+        listCommitPulls: () => [restReleasePull()],
+        read: validFiles({
+          version: "0.2.0",
+          ffiLockVersion: "0.1.0",
+          changelog: "# Changelog\n\n## 0.2.0\n\n- Changes\n",
+        }),
       }),
     /receiver-core-ffi version in Cargo\.lock/,
   );
@@ -189,7 +207,7 @@ test("checkReleaseEligibility fails loudly on wrong event, HEAD mismatch, lockfi
       checkReleaseEligibility({
         env: pushEnv(),
         commit: SHA,
-        listCommitPulls: () => [releasePull()],
+        listCommitPulls: () => [restReleasePull()],
         read: validFiles({ changelog: "# Changelog\n\n## 0.1.0\n\n" }),
       }),
     /nonempty changelog section/,

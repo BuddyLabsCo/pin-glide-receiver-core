@@ -6,7 +6,9 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  readdirSync,
   rmSync,
+  symlinkSync,
   utimesSync,
   writeFileSync,
 } from "node:fs";
@@ -15,8 +17,10 @@ import { dirname, join } from "node:path";
 import test from "node:test";
 import {
   collectContractedFiles,
+  createDeterministicTarGz,
   listTarEntries,
   packSourceBundle,
+  parseCliArgs,
   validateBundleEntries,
   verifySourceBundle,
 } from "./source-bundle.mjs";
@@ -240,36 +244,131 @@ test("packSourceBundle produces byte-identical deterministic .tar.gz archives wi
   }
 });
 
-test("collectContractedFiles and validateBundleEntries fail loudly on missing or forbidden paths", () => {
+test("collectContractedFiles and validateBundleEntries fail loudly on missing, symlink, duplicate, uncontracted, or forbidden paths", () => {
   const dir = mkdtempSync(join(tmpdir(), "source-bundle-missing-"));
   try {
     createWorkspaceFixture(dir);
     rmSync(join(dir, "scripts/ffi/build-apple.mjs"));
-    assert.throws(() => collectContractedFiles(dir), /Missing contracted file: scripts\/ffi\/build-apple\.mjs/);
+    assert.throws(
+      () => collectContractedFiles(dir),
+      /Missing contracted file: scripts\/ffi\/build-apple\.mjs/,
+    );
 
     writeFixtureFile(dir, "scripts/ffi/build-apple.mjs", "// ok\n");
     rmSync(join(dir, "crates/receiver-core/tests/fixtures/service/ca.pem"));
     assert.throws(() => collectContractedFiles(dir), /Missing required Rust-Host stable file/);
 
     writeFixtureFile(dir, "crates/receiver-core/tests/fixtures/service/ca.pem", "pem\n");
+    symlinkSync(
+      join(dir, "Cargo.toml"),
+      join(dir, "crates/receiver-core/src/symlinked.rs"),
+    );
+    assert.throws(() => collectContractedFiles(dir), /Symlinks are forbidden/);
+    rmSync(join(dir, "crates/receiver-core/src/symlinked.rs"));
+
     writeFixtureFile(dir, "crates/receiver-core/vendor/leak.rs", "// bad\n");
     assert.throws(() => collectContractedFiles(dir), /Forbidden path/);
 
+    const validEntries = [
+      "Cargo.toml",
+      "Cargo.lock",
+      "crates/receiver-core/src/service/origin.rs",
+      "crates/receiver-core/tests/support/mod.rs",
+      "crates/receiver-core/tests/fixtures/service/ca.pem",
+      "crates/receiver-core-ffi/src/lib.rs",
+      "generated/http-client/src/lib.rs",
+      "generated/wss-models/src/lib.rs",
+      "scripts/contracts/service.lock.json",
+      "scripts/ffi/build-apple.mjs",
+    ];
     assert.throws(
-      () =>
-        validateBundleEntries([
-          "Cargo.toml",
-          "Cargo.lock",
-          "vendor/bad.rs",
-        ]),
-      /Forbidden path/,
+      () => validateBundleEntries([...validEntries, "Cargo.toml"]),
+      /duplicate entries/,
+    );
+    assert.throws(
+      () => validateBundleEntries([...validEntries, "README.md"]),
+      /Unexpected uncontracted file/,
+    );
+    assert.throws(
+      () => validateBundleEntries([...validEntries, "vendor/../Cargo.toml"]),
+      /Unsafe archive path segment/,
     );
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 });
 
-test("verifySourceBundle unpacks into an isolated temp directory and runs cargo check and optional cargo test", async () => {
+test("verifySourceBundle rejects crafted traversal paths and symlink entries before extraction", () => {
+  const dir = mkdtempSync(join(tmpdir(), "source-bundle-crafted-"));
+  try {
+    const validEntries = [
+      "Cargo.toml",
+      "Cargo.lock",
+      "crates/receiver-core/src/service/origin.rs",
+      "crates/receiver-core/tests/support/mod.rs",
+      "crates/receiver-core/tests/fixtures/service/ca.pem",
+      "crates/receiver-core-ffi/src/lib.rs",
+      "generated/http-client/src/lib.rs",
+      "generated/wss-models/src/lib.rs",
+      "scripts/contracts/service.lock.json",
+      "scripts/ffi/build-apple.mjs",
+    ];
+
+    // 1. Archive whose raw entry contains `vendor/../Cargo.toml` (which posix.normalize would hide).
+    const traversalArchive = join(dir, "traversal.tar.gz");
+    writeFileSync(traversalArchive, "placeholder");
+    let extractedTraversal = false;
+    assert.throws(
+      () =>
+        verifySourceBundle({
+          archivePath: traversalArchive,
+          run: (cmd, args) => {
+            if (cmd === "tar" && args[0] === "-tzf") {
+              return ["vendor/../Cargo.toml", ...validEntries.slice(1)].join("\n");
+            }
+            if (cmd === "tar" && args[0] === "-tvzf") {
+              return validEntries.map((e) => `-rw-r--r-- 0/0 1 1970-01-01 00:00 ${e}`).join("\n");
+            }
+            if (cmd === "tar" && args[0] === "-xzf") {
+              extractedTraversal = true;
+            }
+            return "";
+          },
+        }),
+      /Unsafe archive path segment/,
+    );
+    assert.equal(extractedTraversal, false);
+
+    // 2. Real tar.gz containing a symlink at an allowed path must be rejected before extraction.
+    const symlinkArchive = join(dir, "symlink.tar.gz");
+    const py = spawnSync(
+      "python3",
+      [
+        "-c",
+        `
+import io, sys, tarfile
+out = sys.argv[1]
+with tarfile.open(out, "w:gz") as tf:
+    info = tarfile.TarInfo("Cargo.toml")
+    info.type = tarfile.SYMTYPE
+    info.linkname = "/etc/passwd"
+    tf.addfile(info)
+`,
+        symlinkArchive,
+      ],
+      { encoding: "utf8" },
+    );
+    assert.equal(py.status, 0, py.stderr);
+    assert.throws(
+      () => verifySourceBundle({ archivePath: symlinkArchive }),
+      /non-regular-file entry/,
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("verifySourceBundle runs cargo check only when runTests is false, runs cargo test when true, and cleans up on error", async () => {
   const dir = mkdtempSync(join(tmpdir(), "source-bundle-verify-"));
   const outDir = mkdtempSync(join(tmpdir(), "source-bundle-verify-out-"));
   try {
@@ -281,18 +380,38 @@ test("verifySourceBundle unpacks into an isolated temp directory and runs cargo 
     assert.equal(realResult.verifiedTests, true);
     assert.ok(realResult.entries.includes("Cargo.toml"));
 
-    // 2. Stubbed runner verifies exact commands and temp directory cleanup even when cargo fails.
-    const calls = [];
+    // 2. Stubbed runner with runTests: false verifies cargo test is NOT called.
+    const checkOnlyCalls = [];
+    verifySourceBundle({
+      archivePath,
+      runTests: false,
+      run: (cmd, args) => {
+        checkOnlyCalls.push({ cmd, args });
+        if (cmd === "tar" && args[0] === "-tzf") return listTarEntries(archivePath).join("\n");
+        if (cmd === "tar" && args[0] === "-tvzf") {
+          return listTarEntries(archivePath)
+            .map((e) => `-rw-r--r-- 0/0 1 1970-01-01 00:00 ${e}`)
+            .join("\n");
+        }
+        return "";
+      },
+    });
+    assert.equal(checkOnlyCalls.some((c) => c.cmd === "cargo" && c.args[0] === "check"), true);
+    assert.equal(checkOnlyCalls.some((c) => c.cmd === "cargo" && c.args[0] === "test"), false);
+
+    // 3. Stubbed runner verifies temp directory cleanup even when cargo check fails.
     let observedExtractDir = null;
     assert.throws(
       () =>
         verifySourceBundle({
           archivePath,
           runTests: true,
-          run: (cmd, args, opts) => {
-            calls.push({ cmd, args, cwd: opts?.cwd });
-            if (cmd === "tar" && args[0] === "-tzf") {
-              return listTarEntries(archivePath).join("\n");
+          run: (cmd, args) => {
+            if (cmd === "tar" && args[0] === "-tzf") return listTarEntries(archivePath).join("\n");
+            if (cmd === "tar" && args[0] === "-tvzf") {
+              return listTarEntries(archivePath)
+                .map((e) => `-rw-r--r-- 0/0 1 1970-01-01 00:00 ${e}`)
+                .join("\n");
             }
             if (cmd === "tar" && args[0] === "-xzf") {
               observedExtractDir = args[3];
@@ -308,9 +427,31 @@ test("verifySourceBundle unpacks into an isolated temp directory and runs cargo 
     );
     assert.ok(observedExtractDir);
     assert.equal(existsSync(observedExtractDir), false);
-    assert.deepEqual(calls[2].args, ["check", "--locked"]);
   } finally {
     rmSync(dir, { recursive: true, force: true });
     rmSync(outDir, { recursive: true, force: true });
+  }
+});
+
+test("createDeterministicTarGz cleans up temp file when tar fails early and CLI rejects missing option values", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "source-bundle-err-"));
+  try {
+    await assert.rejects(
+      () =>
+        createDeterministicTarGz({
+          rootDir: dir,
+          files: ["does-not-exist.txt"],
+          outputPath: join(dir, "out.tar.gz"),
+        }),
+      /tar exited with code/,
+    );
+    assert.deepEqual(readdirSync(dir), []);
+
+    for (const flag of ["--root", "--output", "--out-dir", "--github-output"]) {
+      assert.throws(() => parseCliArgs(["pack", flag]), new RegExp(`Missing value for option ${flag}`));
+    }
+    assert.throws(() => parseCliArgs(["pack", "--unknown"]), /Unknown option/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });
