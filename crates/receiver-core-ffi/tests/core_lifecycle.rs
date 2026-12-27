@@ -3,9 +3,8 @@ mod support;
 use std::{fs, sync::Arc};
 
 use receiver_core_ffi::{
-    Command, Core, CoreError, DeliveryStatus, Event, LatestOtp, ModelSource, PairingOutcome,
-    PairingProgress, PairingStart, PopupClose, PopupSource, PopupUpdate, ReceivedSms,
-    ReceptionStartup, SenderNameError, SessionStateProvider, Snapshot,
+    Command, Core, CoreError, DeliveryStatus, Event, ModelSource, PairingOutcome, PairingProgress,
+    PairingStart, PopupClose, ReceptionStartup, SenderNameError, Snapshot,
 };
 use support::{AtomicSessionState, CountingWaker, XorProtector, settings, wait_for};
 
@@ -77,13 +76,10 @@ fn unconfigured_core_starts_with_unconfigured_delivery_and_stops_cleanly() {
     assert_eq!(core.snapshot().delivery, DeliveryStatus::Unconfigured);
     assert!(core.latest_otp().is_none());
 
-    // Lock-free session state transitions and popup close commands succeed while active.
-    assert_eq!(session.unlocked_epoch(), Some(1));
+    // Session lock/unlock and popup close commands succeed while Core is active.
     session.set_locked();
-    assert_eq!(session.unlocked_epoch(), None);
     core.submit(Command::SessionLocked).unwrap();
     session.set_unlocked(2);
-    assert_eq!(session.unlocked_epoch(), Some(2));
     core.submit(Command::SessionUnlocked { epoch: 2 }).unwrap();
 
     for (order, reason) in [
@@ -222,68 +218,6 @@ fn start_receiver_reports_unavailable_storage_and_refresh_recovers_after_fix() {
     assert!(refreshed.is_none());
     assert_eq!(core.snapshot().delivery, DeliveryStatus::MissingCredential);
     core.stop();
-}
-
-#[test]
-fn popup_source_and_latest_otp_ffi_surface_contracts_compile() {
-    // Compile-time verification of exported PopupSource, LatestOtp, ReceivedSms, and PopupUpdate
-    // surfaces across the external FFI boundary without touching receiver-core internals.
-    fn inspect_popup_source(source: &PopupSource) -> (u64, bool, bool, Option<PopupClose>) {
-        (
-            source.order(),
-            source.is_active(),
-            source.is_paired(),
-            source.closed(),
-        )
-    }
-
-    fn inspect_latest_otp(otp: &LatestOtp) -> (String, u64, bool) {
-        (otp.code(), otp.order(), otp.is_current())
-    }
-
-    fn inspect_event(event: Event) {
-        match event {
-            Event::Refresh => {}
-            Event::State { snapshot } => {
-                let _ = (snapshot.delivery, snapshot.pairing);
-            }
-            Event::Original {
-                message:
-                    ReceivedSms {
-                        original,
-                        sender_name,
-                        source,
-                        display_epoch,
-                        otp,
-                    },
-            } => {
-                let _ = (
-                    original.arrival.time,
-                    original.arrival.order,
-                    original.arrival.unlocked_epoch,
-                    original.source_time,
-                    original.pairing_id,
-                    original.body,
-                    sender_name,
-                    inspect_popup_source(&source),
-                    display_epoch,
-                    otp,
-                );
-            }
-            Event::PopupUpdate {
-                update:
-                    PopupUpdate {
-                        source,
-                        state,
-                        is_current,
-                    },
-            } => {
-                let _ = (inspect_popup_source(&source), state, is_current);
-            }
-        }
-    }
-
-    let _ = (inspect_popup_source, inspect_latest_otp, inspect_event);
 }
 
 fn event_kind(event: &Option<Event>) -> &'static str {

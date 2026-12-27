@@ -1,10 +1,10 @@
 mod support;
 
-use std::{fs, sync::Arc};
+use std::{fs, net::TcpListener, sync::Arc};
 
 use receiver_core_ffi::{
-    Core, CoreError, DeliveryStatus, PairingOutcome, PairingProgress, PairingQr, PairingStart,
-    QrMatrix, RegistrationSnapshot, RegistrationStatus, SenderDevice, SenderNameError,
+    Core, CoreError, DeliveryStatus, PairingOutcome, PairingProgress, PairingStart,
+    RegistrationSnapshot, RegistrationStatus, SenderDevice, SenderNameError, Service,
 };
 use support::{AtomicSessionState, CountingWaker, XorProtector, settings, wait_for};
 
@@ -145,7 +145,7 @@ fn delete_unreadable_pairing_removes_only_corrupted_pairings() {
 
     let snapshot = reg.snapshot();
     assert_eq!(snapshot.status, RegistrationStatus::Registered);
-    assert!(!snapshot.pairings[0].needs_repair || !snapshot.pairings[1].needs_repair);
+    assert_eq!(snapshot.pairings.len(), 2);
     assert!(
         snapshot
             .pairings
@@ -184,7 +184,7 @@ fn delete_unreadable_pairing_removes_only_corrupted_pairings() {
 }
 
 #[test]
-fn pairing_operation_lifecycle_and_qr_matrix_surface() {
+fn pairing_operation_cancels_in_flight_attempt_and_refreshes_terminal_failure() {
     let dir = tempfile::tempdir().unwrap();
     let session = AtomicSessionState::unlocked(1);
     let core = Core::start(
@@ -197,51 +197,54 @@ fn pairing_operation_lifecycle_and_qr_matrix_surface() {
 
     assert!(core.pairing_operation().is_none());
 
-    let op = core
+    // Start an active pairing attempt against a held loopback TCP listener so TLS handshake stays
+    // in-flight until explicitly cancelled.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let service = Service::new(format!(
+        "https://127.0.0.1:{}",
+        listener.local_addr().unwrap().port()
+    ))
+    .unwrap();
+    let active = core
         .start_pairing(
-            None,
+            Some(service),
             PairingStart::PairOrResume,
             settings(Arc::clone(&session)),
         )
         .unwrap();
-    assert!(!op.adding_sender());
-    assert!(!op.recovering_receiver());
+    let _held_connection = listener.accept().unwrap();
+    assert!(!active.adding_sender());
+    assert!(!active.recovering_receiver());
+    assert_eq!(active.progress(), PairingProgress::Preparing);
+    assert!(active.enrollment_active());
+    assert!(active.qr().is_none());
+    assert!(core.pairing_operation().is_some());
 
+    active.cancel();
     wait_for(|| {
-        op.progress()
+        active.progress()
             == PairingProgress::Finished {
-                outcome: PairingOutcome::CreateFailed,
+                outcome: PairingOutcome::Canceled,
             }
     });
-    assert!(!op.enrollment_active());
-    assert!(op.qr().is_none());
-    assert_eq!(op.delivery_status(), DeliveryStatus::Unconfigured);
-    op.cancel();
+    assert!(!active.enrollment_active());
+    assert_eq!(active.delivery_status(), DeliveryStatus::Unregistered);
 
-    // Terminal attempt can be refreshed through FFI.
+    // Refreshing the terminal attempt with no configured Service transitions to CreateFailed.
     let retry = core
-        .refresh_pairing(op, None, settings(session))
+        .refresh_pairing(active, None, settings(session))
         .unwrap()
-        .expect("refreshing CreateFailed starts a new pairing operation");
+        .expect("refreshing Canceled starts a new pairing operation");
     wait_for(|| {
         retry.progress()
             == PairingProgress::Finished {
                 outcome: PairingOutcome::CreateFailed,
             }
     });
+    assert!(!retry.enrollment_active());
+    assert!(retry.qr().is_none());
+    assert_eq!(retry.delivery_status(), DeliveryStatus::Unconfigured);
     assert!(core.pairing_operation().is_some());
-
-    // Portable QrMatrix and PairingQr record layout check.
-    let qr = PairingQr {
-        matrix: QrMatrix {
-            width: 2,
-            modules: vec![1, 0, 0, 1],
-        },
-        remaining_seconds: 120,
-    };
-    assert_eq!(qr.matrix.width, 2);
-    assert_eq!(qr.matrix.modules.len(), 4);
-    assert_eq!(qr.remaining_seconds, 120);
 
     core.stop();
 }

@@ -65,24 +65,6 @@ impl From<CustomModel> for receiver_core::CustomModel {
     }
 }
 
-impl CustomModel {
-    pub fn is_configured(&self) -> bool {
-        receiver_core::CustomModel::from(self.clone()).is_configured()
-    }
-
-    pub fn valid_base_url(value: &str) -> bool {
-        receiver_core::CustomModel::valid_base_url(value)
-    }
-
-    pub fn can_reuse_key(&self, address: &str) -> bool {
-        receiver_core::CustomModel::from(self.clone()).can_reuse_key(address)
-    }
-
-    pub fn same_origin(left: &str, right: &str) -> bool {
-        receiver_core::CustomModel::same_origin(left, right)
-    }
-}
-
 #[uniffi::export]
 pub fn custom_model_is_configured(model: CustomModel) -> bool {
     receiver_core::CustomModel::from(model).is_configured()

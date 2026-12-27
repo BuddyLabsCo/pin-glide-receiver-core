@@ -63,8 +63,12 @@ impl receiver_core::SessionStateProvider for ForeignSessionStateProvider {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
     use super::*;
-    use receiver_core::SecretProtector as CoreSecretProtector;
+    use receiver_core::{
+        SecretProtector as CoreSecretProtector, SessionStateProvider as CoreSessionStateProvider,
+    };
 
     struct StubProtector {
         fail_with: Option<CoreError>,
@@ -86,6 +90,17 @@ mod tests {
         }
     }
 
+    struct StubSessionState {
+        epoch: AtomicU64,
+    }
+
+    impl SessionStateProvider for StubSessionState {
+        fn unlocked_epoch(&self) -> Option<u64> {
+            let current = self.epoch.load(Ordering::SeqCst);
+            (current != 0).then_some(current)
+        }
+    }
+
     #[test]
     fn foreign_secret_protector_wraps_unprotect_in_zeroizing_and_maps_errors() {
         let bridge = ForeignSecretProtector::new(Arc::new(StubProtector { fail_with: None }));
@@ -103,5 +118,20 @@ mod tests {
         assert_eq!(protect_err.kind(), io::ErrorKind::InvalidData);
         let unprotect_err = failing.unprotect(b"a").unwrap_err();
         assert_eq!(unprotect_err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn foreign_session_state_provider_forwards_unlocked_epoch_transitions() {
+        let state = Arc::new(StubSessionState {
+            epoch: AtomicU64::new(1),
+        });
+        let bridge = ForeignSessionStateProvider::new(Arc::clone(&state) as Arc<_>);
+        assert_eq!(bridge.unlocked_epoch(), Some(1));
+
+        state.epoch.store(0, Ordering::SeqCst);
+        assert_eq!(bridge.unlocked_epoch(), None);
+
+        state.epoch.store(42, Ordering::SeqCst);
+        assert_eq!(bridge.unlocked_epoch(), Some(42));
     }
 }

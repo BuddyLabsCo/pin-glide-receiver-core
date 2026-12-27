@@ -55,7 +55,7 @@ pub enum Event {
     Refresh,
     State { snapshot: Snapshot },
     Original { message: ReceivedSms },
-    PopupUpdate { update: PopupUpdate },
+    PopupUpdate { update: Arc<PopupUpdate> },
 }
 
 impl From<receiver_core::Event> for Event {
@@ -69,7 +69,7 @@ impl From<receiver_core::Event> for Event {
                 message: ReceivedSms::from(message),
             },
             receiver_core::Event::PopupUpdate(update) => Self::PopupUpdate {
-                update: PopupUpdate::from(update),
+                update: Arc::new(PopupUpdate::from_core(update)),
             },
         }
     }

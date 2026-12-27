@@ -1,13 +1,18 @@
 mod support;
 
-use std::sync::{Arc, atomic::Ordering};
+use std::{
+    fs,
+    net::TcpListener,
+    sync::{Arc, atomic::Ordering},
+};
 
 use receiver_core_ffi::{
-    Connectivity, ConnectivitySource, Core, CoreError, CreateError, CustomModel, ModelSource,
-    PairingSettings, Service, SettingsSnapshot, custom_model_can_reuse_key,
-    custom_model_is_configured, custom_model_same_origin, custom_model_valid_base_url,
+    Connectivity, ConnectivitySource, Core, CoreError, CreateError, CustomModel, DeliveryStatus,
+    ModelSource, PairingSettings, ReceptionStartup, Service, SettingsSnapshot,
+    custom_model_can_reuse_key, custom_model_is_configured, custom_model_same_origin,
+    custom_model_valid_base_url,
 };
-use support::{AtomicSessionState, CountingWaker, XorProtector};
+use support::{AtomicSessionState, CountingWaker, XorProtector, wait_for};
 
 #[test]
 fn settings_persist_across_restart_and_propagate_protector_errors() {
@@ -162,7 +167,6 @@ fn custom_model_helpers_match_core_origin_and_reuse_rules() {
         has_saved_key: true,
     };
     assert!(custom_model_is_configured(model.clone()));
-    assert!(model.is_configured());
     assert!(custom_model_can_reuse_key(
         model.clone(),
         "https://models.example.com/v2/chat".to_owned()
@@ -241,13 +245,51 @@ fn service_enforces_https_only_origins_and_connectivity_updates() {
     }
 
     let connectivity = ConnectivitySource::with_initial(Connectivity {
-        suspended: false,
+        suspended: true,
         resumes: 0,
         improvements: 0,
     });
-    connectivity.set_suspended(true);
-    connectivity.improved();
-    connectivity.set_suspended(false);
     let settings = PairingSettings::new(Arc::clone(&connectivity), AtomicSessionState::unlocked(1));
+    assert!(Arc::ptr_eq(&connectivity, &settings.connectivity()));
+
+    // Verify ConnectivitySource suspension and resume transitions are observed by Core reception.
+    let dir = tempfile::tempdir().unwrap();
+    let token = XorProtector::cipher(b"receiver-token-connectivity");
+    fs::write(
+        dir.path().join("registration.json"),
+        format!(
+            r#"{{
+                "version": 6,
+                "receiver_id": "receiver-1",
+                "protected_receiver_token": {token:?},
+                "active_pairings": {{}}
+            }}"#
+        ),
+    )
+    .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let loopback_service = Service::new(format!(
+        "https://127.0.0.1:{}",
+        listener.local_addr().unwrap().port()
+    ))
+    .unwrap();
+    let core = Core::start(
+        dir.path().to_string_lossy().into_owned(),
+        XorProtector::new(),
+        true,
+        CountingWaker::new(),
+    )
+    .unwrap();
+    let started = core
+        .start_receiver(Some(loopback_service), Arc::clone(&settings))
+        .unwrap();
+    assert_eq!(started.startup, ReceptionStartup::Registered);
+    assert!(started.operation.is_none());
+    wait_for(|| core.snapshot().delivery == DeliveryStatus::Suspended);
+
     settings.connectivity().improved();
+    settings.connectivity().set_suspended(false);
+    let _held_socket = listener.accept().unwrap();
+    wait_for(|| core.snapshot().delivery == DeliveryStatus::Connecting);
+    core.stop();
 }

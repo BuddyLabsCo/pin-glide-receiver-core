@@ -96,11 +96,11 @@ pub enum ExtractionState {
     Finished { code: Option<String> },
 }
 
-impl From<receiver_core::ExtractionState> for ExtractionState {
-    fn from(value: receiver_core::ExtractionState) -> Self {
+impl From<&receiver_core::ExtractionState> for ExtractionState {
+    fn from(value: &receiver_core::ExtractionState) -> Self {
         match value {
             receiver_core::ExtractionState::Pending => Self::Pending,
-            receiver_core::ExtractionState::Finished(code) => Self::Finished { code },
+            receiver_core::ExtractionState::Finished(code) => Self::Finished { code: code.clone() },
         }
     }
 }
@@ -223,21 +223,29 @@ impl From<receiver_core::ReceivedSms> for ReceivedSms {
     }
 }
 
-#[derive(Clone, uniffi::Record)]
+#[derive(uniffi::Object)]
 pub struct PopupUpdate {
-    pub source: Arc<PopupSource>,
-    pub state: ExtractionState,
-    pub is_current: bool,
+    inner: receiver_core::PopupUpdate,
 }
 
-impl From<receiver_core::PopupUpdate> for PopupUpdate {
-    fn from(value: receiver_core::PopupUpdate) -> Self {
-        let is_current = value.is_current();
-        Self {
-            source: Arc::new(PopupSource::from_core(value.source)),
-            state: ExtractionState::from(value.state),
-            is_current,
-        }
+impl PopupUpdate {
+    pub(crate) fn from_core(inner: receiver_core::PopupUpdate) -> Self {
+        Self { inner }
+    }
+}
+
+#[uniffi::export]
+impl PopupUpdate {
+    pub fn source(&self) -> Arc<PopupSource> {
+        Arc::new(PopupSource::from_core(self.inner.source.clone()))
+    }
+
+    pub fn state(&self) -> ExtractionState {
+        ExtractionState::from(&self.inner.state)
+    }
+
+    pub fn is_current(&self) -> bool {
+        self.inner.is_current()
     }
 }
 

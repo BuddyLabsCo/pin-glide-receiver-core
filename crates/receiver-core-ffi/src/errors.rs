@@ -148,26 +148,61 @@ mod tests {
     #[test]
     fn maps_io_error_kinds_deterministically_and_round_trips() {
         let cases = [
-            (io::ErrorKind::BrokenPipe, "stopped"),
-            (io::ErrorKind::InvalidInput, "bad input"),
-            (io::ErrorKind::InvalidData, "bad data"),
-            (io::ErrorKind::WouldBlock, "busy"),
-            (io::ErrorKind::NotFound, "missing"),
-            (io::ErrorKind::PermissionDenied, "denied"),
+            (
+                io::ErrorKind::BrokenPipe,
+                "stopped",
+                CoreError::Stopped {
+                    message: "stopped".to_owned(),
+                },
+                io::ErrorKind::BrokenPipe,
+            ),
+            (
+                io::ErrorKind::InvalidInput,
+                "bad input",
+                CoreError::InvalidInput {
+                    message: "bad input".to_owned(),
+                },
+                io::ErrorKind::InvalidInput,
+            ),
+            (
+                io::ErrorKind::InvalidData,
+                "bad data",
+                CoreError::InvalidData {
+                    message: "bad data".to_owned(),
+                },
+                io::ErrorKind::InvalidData,
+            ),
+            (
+                io::ErrorKind::WouldBlock,
+                "busy",
+                CoreError::WouldBlock {
+                    message: "busy".to_owned(),
+                },
+                io::ErrorKind::WouldBlock,
+            ),
+            (
+                io::ErrorKind::NotFound,
+                "missing",
+                CoreError::NotFound {
+                    message: "missing".to_owned(),
+                },
+                io::ErrorKind::NotFound,
+            ),
+            (
+                io::ErrorKind::PermissionDenied,
+                "denied",
+                CoreError::Io {
+                    message: "denied".to_owned(),
+                },
+                io::ErrorKind::Other,
+            ),
         ];
-        for (kind, msg) in cases {
-            let core_err = CoreError::from(io::Error::new(kind, msg));
-            let expected_kind = match &core_err {
-                CoreError::Stopped { message: _ } => io::ErrorKind::BrokenPipe,
-                CoreError::InvalidInput { message: _ } => io::ErrorKind::InvalidInput,
-                CoreError::InvalidData { message: _ } => io::ErrorKind::InvalidData,
-                CoreError::WouldBlock { message: _ } => io::ErrorKind::WouldBlock,
-                CoreError::NotFound { message: _ } => io::ErrorKind::NotFound,
-                CoreError::Io { message: _ } => io::ErrorKind::Other,
-            };
+        for (input_kind, msg, expected_error, expected_round_trip_kind) in cases {
+            let core_err = CoreError::from(io::Error::new(input_kind, msg));
+            assert_eq!(core_err, expected_error);
             let round_tripped = io::Error::from(core_err);
-            assert_eq!(round_tripped.kind(), expected_kind);
-            assert!(round_tripped.to_string().contains(msg));
+            assert_eq!(round_tripped.kind(), expected_round_trip_kind);
+            assert_eq!(round_tripped.to_string(), msg);
         }
 
         let callback_err = CoreError::from(uniffi::UnexpectedUniFFICallbackError {

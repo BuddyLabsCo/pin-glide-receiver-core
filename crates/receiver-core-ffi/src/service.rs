@@ -140,3 +140,22 @@ impl PairingSettings {
         Arc::clone(&self.connectivity)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn connectivity_round_trips_all_fields() {
+        let original = Connectivity {
+            suspended: true,
+            resumes: 3,
+            improvements: 7,
+        };
+        let core_value = receiver_core::Connectivity::from(original);
+        assert!(core_value.suspended);
+        assert_eq!(core_value.resumes, 3);
+        assert_eq!(core_value.improvements, 7);
+        assert_eq!(Connectivity::from(core_value), original);
+    }
+}
