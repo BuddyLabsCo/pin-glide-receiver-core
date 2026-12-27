@@ -25,7 +25,6 @@ function makeNeeds(results, outputs = {}) {
 }
 
 test("isAutoReleasePullRequest and classifyCiRoute enforce fork-safe Release Proposal classification", () => {
-  // Same-repo auto-release -> main PR is classified as Release Proposal.
   const releasePr = {
     eventName: "pull_request",
     repository: REPO,
@@ -100,18 +99,36 @@ test("isAutoReleasePullRequest and classifyCiRoute enforce fork-safe Release Pro
   );
 });
 
-test("evaluateCiGate accepts Normal PRs and fork-spoofed auto-release PRs with path-scoped Service Contracts", () => {
-  for (const headRepo of [REPO, "fork-user/pin-glide-receiver-core"]) {
-    const headRef = headRepo === REPO ? "feat/ci-wiring" : "auto-release";
-
-    // Without contract changes: Service Contracts must be skipped.
-    const skippedContracts = evaluateCiGate({
+test("evaluateCiGate accepts Normal PRs, fork-spoofed auto-release PRs, and push to main using needs.quality_parity.outputs.contracts", () => {
+  const normalPrAndPushCases = [
+    {
       eventName: "pull_request",
       repository: REPO,
-      headRepo,
-      headRef,
+      headRepo: REPO,
+      headRef: "feat/ci-wiring",
       baseRef: "main",
-      contractsChanged: "false",
+      expectedRoute: "normal_pr",
+    },
+    {
+      eventName: "pull_request",
+      repository: REPO,
+      headRepo: "fork-user/pin-glide-receiver-core",
+      headRef: "auto-release",
+      baseRef: "main",
+      expectedRoute: "normal_pr",
+    },
+    {
+      eventName: "push",
+      repository: REPO,
+      ref: "refs/heads/main",
+      expectedRoute: "push_main",
+    },
+  ];
+
+  for (const ctx of normalPrAndPushCases) {
+    // Without contract changes: Service Contracts must be skipped.
+    const skippedContracts = evaluateCiGate({
+      ...ctx,
       jobs: makeNeeds(
         {
           quality_parity: "success",
@@ -125,16 +142,12 @@ test("evaluateCiGate accepts Normal PRs and fork-spoofed auto-release PRs with p
       ),
     });
     assert.equal(skippedContracts.ok, true, skippedContracts.errors.join("\n"));
-    assert.equal(skippedContracts.route, "normal_pr");
+    assert.equal(skippedContracts.route, ctx.expectedRoute);
+    assert.equal(skippedContracts.contractsChanged, false);
 
     // With contract changes: Service Contracts must succeed.
     const requiredContracts = evaluateCiGate({
-      eventName: "pull_request",
-      repository: REPO,
-      headRepo,
-      headRef,
-      baseRef: "main",
-      contractsChanged: "true",
+      ...ctx,
       jobs: makeNeeds(
         {
           quality_parity: "success",
@@ -148,28 +161,30 @@ test("evaluateCiGate accepts Normal PRs and fork-spoofed auto-release PRs with p
       ),
     });
     assert.equal(requiredContracts.ok, true, requiredContracts.errors.join("\n"));
-
-    // Cross-repo fork spoofing auto-release MUST fail if Linux jobs were skipped.
-    const bypassedLinux = evaluateCiGate({
-      eventName: "pull_request",
-      repository: REPO,
-      headRepo: "fork-user/pin-glide-receiver-core",
-      headRef: "auto-release",
-      baseRef: "main",
-      contractsChanged: "",
-      jobs: makeNeeds({
-        quality_parity: "skipped",
-        linux_core_ffi: "skipped",
-        service_contracts: "skipped",
-        windows_msvc: "success",
-        macos_apple_silicon_ffi: "success",
-        release_metadata: "success",
-      }),
-    });
-    assert.equal(bypassedLinux.ok, false);
-    assert.ok(bypassedLinux.errors.some((e) => e.includes("quality_parity")));
-    assert.ok(bypassedLinux.errors.some((e) => e.includes("linux_core_ffi")));
+    assert.equal(requiredContracts.route, ctx.expectedRoute);
+    assert.equal(requiredContracts.contractsChanged, true);
   }
+
+  // Cross-repo fork spoofing auto-release MUST fail if Linux jobs were skipped.
+  const bypassedLinux = evaluateCiGate({
+    eventName: "pull_request",
+    repository: REPO,
+    headRepo: "fork-user/pin-glide-receiver-core",
+    headRef: "auto-release",
+    baseRef: "main",
+    jobs: makeNeeds({
+      quality_parity: "skipped",
+      linux_core_ffi: "skipped",
+      service_contracts: "skipped",
+      windows_msvc: "success",
+      macos_apple_silicon_ffi: "success",
+      release_metadata: "success",
+    }),
+  });
+  assert.equal(bypassedLinux.ok, false);
+  assert.equal(bypassedLinux.route, "normal_pr");
+  assert.ok(bypassedLinux.errors.some((e) => e.includes("quality_parity")));
+  assert.ok(bypassedLinux.errors.some((e) => e.includes("linux_core_ffi")));
 });
 
 test("evaluateCiGate catches Service Contracts skip vs failure, missing contracts output, and cancelled jobs", () => {
@@ -180,36 +195,44 @@ test("evaluateCiGate catches Service Contracts skip vs failure, missing contract
     headRepo: REPO,
     headRef: "fix/contracts",
     baseRef: "main",
-    contractsChanged: "true",
-    jobs: makeNeeds({
-      quality_parity: "success",
-      linux_core_ffi: "success",
-      service_contracts: "skipped",
-      windows_msvc: "skipped",
-      macos_apple_silicon_ffi: "skipped",
-      release_metadata: "skipped",
-    }),
+    jobs: makeNeeds(
+      {
+        quality_parity: "success",
+        linux_core_ffi: "success",
+        service_contracts: "skipped",
+        windows_msvc: "skipped",
+        macos_apple_silicon_ffi: "skipped",
+        release_metadata: "skipped",
+      },
+      { quality_parity: { contracts: "true" } },
+    ),
   });
   assert.equal(skippedWhenRequired.ok, false);
-  assert.ok(skippedWhenRequired.errors.some((e) => e.includes("service_contracts")));
+  assert.ok(
+    skippedWhenRequired.errors.some((e) => /service_contracts.*expected "success", got "skipped"/.test(e)),
+  );
 
   // contracts=true and service_contracts failed -> FAIL
   const failedContracts = evaluateCiGate({
     eventName: "push",
     repository: REPO,
     ref: "refs/heads/main",
-    contractsChanged: "true",
-    jobs: makeNeeds({
-      quality_parity: "success",
-      linux_core_ffi: "success",
-      service_contracts: "failure",
-      windows_msvc: "skipped",
-      macos_apple_silicon_ffi: "skipped",
-      release_metadata: "skipped",
-    }),
+    jobs: makeNeeds(
+      {
+        quality_parity: "success",
+        linux_core_ffi: "success",
+        service_contracts: "failure",
+        windows_msvc: "skipped",
+        macos_apple_silicon_ffi: "skipped",
+        release_metadata: "skipped",
+      },
+      { quality_parity: { contracts: "true" } },
+    ),
   });
   assert.equal(failedContracts.ok, false);
-  assert.ok(failedContracts.errors.some((e) => e.includes("service_contracts")));
+  assert.ok(
+    failedContracts.errors.some((e) => /service_contracts.*expected "success", got "failure"/.test(e)),
+  );
 
   // contracts=false but service_contracts unexpectedly failed -> FAIL
   const unexpectedFailure = evaluateCiGate({
@@ -218,27 +241,52 @@ test("evaluateCiGate catches Service Contracts skip vs failure, missing contract
     headRepo: REPO,
     headRef: "docs/readme",
     baseRef: "main",
-    contractsChanged: "false",
-    jobs: makeNeeds({
-      quality_parity: "success",
-      linux_core_ffi: "success",
-      service_contracts: "failure",
-      windows_msvc: "skipped",
-      macos_apple_silicon_ffi: "skipped",
-      release_metadata: "skipped",
-    }),
+    jobs: makeNeeds(
+      {
+        quality_parity: "success",
+        linux_core_ffi: "success",
+        service_contracts: "failure",
+        windows_msvc: "skipped",
+        macos_apple_silicon_ffi: "skipped",
+        release_metadata: "skipped",
+      },
+      { quality_parity: { contracts: "false" } },
+    ),
   });
   assert.equal(unexpectedFailure.ok, false);
-  assert.ok(unexpectedFailure.errors.some((e) => e.includes("service_contracts")));
+  assert.ok(
+    unexpectedFailure.errors.some((e) => /service_contracts.*expected "skipped", got "failure"/.test(e)),
+  );
 
-  // quality_parity succeeded but contracts output is missing -> fail closed
-  const missingContractsOutput = evaluateCiGate({
+  // quality_parity succeeded with missing contracts output even if service_contracts succeeded ->
+  // ONLY the dedicated missing-contracts check fails.
+  const missingContractsOnly = evaluateCiGate({
     eventName: "pull_request",
     repository: REPO,
     headRepo: REPO,
     headRef: "feat/x",
     baseRef: "main",
-    contractsChanged: "",
+    jobs: makeNeeds({
+      quality_parity: "success",
+      linux_core_ffi: "success",
+      service_contracts: "success",
+      windows_msvc: "skipped",
+      macos_apple_silicon_ffi: "skipped",
+      release_metadata: "skipped",
+    }),
+  });
+  assert.equal(missingContractsOnly.ok, false);
+  assert.equal(missingContractsOnly.errors.length, 1);
+  assert.match(missingContractsOnly.errors[0], /^Missing "contracts"/);
+
+  // quality_parity succeeded with missing contracts output and service_contracts skipped ->
+  // BOTH missing-contracts and fail-closed service_contracts errors are reported.
+  const missingContractsSkipped = evaluateCiGate({
+    eventName: "pull_request",
+    repository: REPO,
+    headRepo: REPO,
+    headRef: "feat/x",
+    baseRef: "main",
     jobs: makeNeeds({
       quality_parity: "success",
       linux_core_ffi: "success",
@@ -248,8 +296,13 @@ test("evaluateCiGate catches Service Contracts skip vs failure, missing contract
       release_metadata: "skipped",
     }),
   });
-  assert.equal(missingContractsOutput.ok, false);
-  assert.ok(missingContractsOutput.errors.some((e) => e.includes("contracts")));
+  assert.equal(missingContractsSkipped.ok, false);
+  assert.ok(missingContractsSkipped.errors.some((e) => /^Missing "contracts"/.test(e)));
+  assert.ok(
+    missingContractsSkipped.errors.some((e) =>
+      /service_contracts.*expected "success", got "skipped"/.test(e),
+    ),
+  );
 
   // quality_parity failed while service_contracts ran and passed -> still FAIL
   const qualityFailedContractsPassed = evaluateCiGate({
@@ -258,15 +311,17 @@ test("evaluateCiGate catches Service Contracts skip vs failure, missing contract
     headRepo: REPO,
     headRef: "feat/contract-bump",
     baseRef: "main",
-    contractsChanged: "true",
-    jobs: makeNeeds({
-      quality_parity: "failure",
-      linux_core_ffi: "success",
-      service_contracts: "success",
-      windows_msvc: "skipped",
-      macos_apple_silicon_ffi: "skipped",
-      release_metadata: "skipped",
-    }),
+    jobs: makeNeeds(
+      {
+        quality_parity: "failure",
+        linux_core_ffi: "success",
+        service_contracts: "success",
+        windows_msvc: "skipped",
+        macos_apple_silicon_ffi: "skipped",
+        release_metadata: "skipped",
+      },
+      { quality_parity: { contracts: "true" } },
+    ),
   });
   assert.equal(qualityFailedContractsPassed.ok, false);
   assert.ok(qualityFailedContractsPassed.errors.some((e) => e.includes("quality_parity")));
@@ -276,29 +331,29 @@ test("evaluateCiGate catches Service Contracts skip vs failure, missing contract
     eventName: "push",
     repository: REPO,
     ref: "refs/heads/main",
-    contractsChanged: "false",
-    jobs: makeNeeds({
-      quality_parity: "success",
-      linux_core_ffi: "cancelled",
-      service_contracts: "skipped",
-      windows_msvc: "skipped",
-      macos_apple_silicon_ffi: "skipped",
-      release_metadata: "skipped",
-    }),
+    jobs: makeNeeds(
+      {
+        quality_parity: "success",
+        linux_core_ffi: "cancelled",
+        service_contracts: "skipped",
+        windows_msvc: "skipped",
+        macos_apple_silicon_ffi: "skipped",
+        release_metadata: "skipped",
+      },
+      { quality_parity: { contracts: "false" } },
+    ),
   });
   assert.equal(cancelledLinux.ok, false);
   assert.ok(cancelledLinux.errors.some((e) => e.includes("linux_core_ffi")));
 });
 
 test("evaluateCiGate validates same-repo auto-release -> main PRs and workflow_dispatch runs", () => {
-  // Same-repo auto-release -> main PR passes when Windows, macOS, and Release Metadata succeed.
   const autoReleasePass = evaluateCiGate({
     eventName: "pull_request",
     repository: REPO,
     headRepo: REPO,
     headRef: "auto-release",
     baseRef: "main",
-    contractsChanged: "",
     jobs: makeNeeds({
       quality_parity: "skipped",
       linux_core_ffi: "skipped",
@@ -311,7 +366,6 @@ test("evaluateCiGate validates same-repo auto-release -> main PRs and workflow_d
   assert.equal(autoReleasePass.ok, true, autoReleasePass.errors.join("\n"));
   assert.equal(autoReleasePass.route, "auto_release_pr");
 
-  // Same-repo auto-release -> main PR fails if any of Windows, macOS, or Release Metadata fails.
   for (const brokenJob of ["windows_msvc", "macos_apple_silicon_ffi", "release_metadata"]) {
     const results = {
       quality_parity: "skipped",
@@ -328,67 +382,75 @@ test("evaluateCiGate validates same-repo auto-release -> main PRs and workflow_d
       headRepo: REPO,
       headRef: "auto-release",
       baseRef: "main",
-      contractsChanged: "",
       jobs: makeNeeds(results),
     });
     assert.equal(verdict.ok, false);
     assert.ok(verdict.errors.some((e) => e.includes(brokenJob)));
   }
 
-  // workflow_dispatch runs Quality & Parity, Linux Core & FFI, Service Contracts, Windows MSVC, macOS FFI,
-  // and skips Release Metadata.
   const dispatchPass = evaluateCiGate({
     eventName: "workflow_dispatch",
     repository: REPO,
-    contractsChanged: "false",
-    jobs: makeNeeds({
-      quality_parity: "success",
-      linux_core_ffi: "success",
-      service_contracts: "success",
-      windows_msvc: "success",
-      macos_apple_silicon_ffi: "success",
-      release_metadata: "skipped",
-    }),
+    jobs: makeNeeds(
+      {
+        quality_parity: "success",
+        linux_core_ffi: "success",
+        service_contracts: "success",
+        windows_msvc: "success",
+        macos_apple_silicon_ffi: "success",
+        release_metadata: "skipped",
+      },
+      { quality_parity: { contracts: "false" } },
+    ),
   });
   assert.equal(dispatchPass.ok, true, dispatchPass.errors.join("\n"));
   assert.equal(dispatchPass.route, "workflow_dispatch");
 
-  // workflow_dispatch fails if Service Contracts was skipped even when contractsChanged is false.
+  // workflow_dispatch fails if Service Contracts was skipped even when contracts is false.
   const dispatchMissingContracts = evaluateCiGate({
     eventName: "workflow_dispatch",
     repository: REPO,
-    contractsChanged: "false",
-    jobs: makeNeeds({
-      quality_parity: "success",
-      linux_core_ffi: "success",
-      service_contracts: "skipped",
-      windows_msvc: "success",
-      macos_apple_silicon_ffi: "success",
-      release_metadata: "skipped",
-    }),
+    jobs: makeNeeds(
+      {
+        quality_parity: "success",
+        linux_core_ffi: "success",
+        service_contracts: "skipped",
+        windows_msvc: "success",
+        macos_apple_silicon_ffi: "success",
+        release_metadata: "skipped",
+      },
+      { quality_parity: { contracts: "false" } },
+    ),
   });
   assert.equal(dispatchMissingContracts.ok, false);
   assert.ok(dispatchMissingContracts.errors.some((e) => e.includes("service_contracts")));
 });
 
 test("evaluateCiGate fails if an unexpected extra job fails or is cancelled", () => {
-  const verdict = evaluateCiGate({
-    eventName: "push",
-    repository: REPO,
-    ref: "refs/heads/main",
-    contractsChanged: "false",
-    jobs: makeNeeds({
-      quality_parity: "success",
-      linux_core_ffi: "success",
-      service_contracts: "skipped",
-      windows_msvc: "skipped",
-      macos_apple_silicon_ffi: "skipped",
-      release_metadata: "skipped",
-      android_aar: "failure",
-    }),
-  });
-  assert.equal(verdict.ok, false);
-  assert.ok(verdict.errors.some((e) => e.includes("android_aar")));
+  for (const badResult of ["failure", "cancelled"]) {
+    const verdict = evaluateCiGate({
+      eventName: "push",
+      repository: REPO,
+      ref: "refs/heads/main",
+      jobs: makeNeeds(
+        {
+          quality_parity: "success",
+          linux_core_ffi: "success",
+          service_contracts: "skipped",
+          windows_msvc: "skipped",
+          macos_apple_silicon_ffi: "skipped",
+          release_metadata: "skipped",
+          android_aar: badResult,
+        },
+        { quality_parity: { contracts: "false" } },
+      ),
+    });
+    assert.equal(verdict.ok, false);
+    assert.ok(
+      verdict.errors.some((e) => e.includes("android_aar") && e.includes(badResult)),
+      `Expected error mentioning android_aar and ${badResult}, got: ${verdict.errors.join("; ")}`,
+    );
+  }
 });
 
 test("parseContractsChanged and expectedJobResults cover all known CI jobs", () => {
@@ -408,10 +470,10 @@ test("evaluateCiGateFromEnv and CLI entry point read GitHub Actions environment 
   const env = {
     CI_EVENT_NAME: "pull_request",
     CI_REPOSITORY: REPO,
+    CI_REF: "refs/pull/42/merge",
     CI_HEAD_REPO: REPO,
     CI_HEAD_REF: "auto-release",
     CI_BASE_REF: "main",
-    CI_CONTRACTS_CHANGED: "",
     CI_JOBS_JSON: JSON.stringify(
       makeNeeds({
         quality_parity: "skipped",

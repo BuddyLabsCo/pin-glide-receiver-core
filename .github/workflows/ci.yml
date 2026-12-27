@@ -47,7 +47,9 @@ jobs:
 
       - name: Ensure pinned Rust toolchain
         run: |
+          rustc --version
           TOOLCHAIN=$(rustup show active-toolchain | awk '{print $1}')
+          test -n "$TOOLCHAIN"
           rustup default "$TOOLCHAIN"
 
       - name: Cache Cargo artifacts
@@ -99,7 +101,9 @@ jobs:
 
       - name: Ensure pinned Rust toolchain
         run: |
+          rustc --version
           TOOLCHAIN=$(rustup show active-toolchain | awk '{print $1}')
+          test -n "$TOOLCHAIN"
           rustup default "$TOOLCHAIN"
 
       - name: Cache Cargo artifacts
@@ -182,8 +186,15 @@ jobs:
       - name: Ensure pinned Rust toolchain
         shell: pwsh
         run: |
-          $toolchain = (rustup show active-toolchain).Split(' ')[0]
+          $ErrorActionPreference = "Stop"
+          rustc --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $active = rustup show active-toolchain
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $toolchain = ($active -split '\s+')[0]
+          if (-not $toolchain) { throw "Failed to resolve active Rust toolchain" }
           rustup default $toolchain
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
@@ -222,7 +233,9 @@ jobs:
 
       - name: Ensure pinned Rust toolchain and Apple Silicon target
         run: |
+          rustc --version
           TOOLCHAIN=$(rustup show active-toolchain | awk '{print $1}')
+          test -n "$TOOLCHAIN"
           rustup default "$TOOLCHAIN"
           rustup target add aarch64-apple-darwin
 
@@ -280,6 +293,5 @@ jobs:
           CI_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
           CI_HEAD_REF: ${{ github.head_ref }}
           CI_BASE_REF: ${{ github.base_ref }}
-          CI_CONTRACTS_CHANGED: ${{ needs.quality_parity.outputs.contracts }}
           CI_JOBS_JSON: ${{ toJSON(needs) }}
         run: node scripts/quality/ci-gate.mjs

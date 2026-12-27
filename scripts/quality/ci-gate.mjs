@@ -13,7 +13,7 @@ export const VALID_JOB_RESULTS = new Set(["success", "failure", "cancelled", "sk
 
 const CI_JOB_BY_ID = new Map(CI_JOBS.map((job) => [job.id, job]));
 
-function nonEmptyString(value) {
+function trimmedString(value) {
   return typeof value === "string" && value.trim().length > 0 ? value.trim() : "";
 }
 
@@ -24,8 +24,8 @@ export function isAutoReleasePullRequest({
   headRef,
   baseRef,
 } = {}) {
-  const repo = nonEmptyString(repository);
-  const headRepository = nonEmptyString(headRepo);
+  const repo = trimmedString(repository);
+  const headRepository = trimmedString(headRepo);
   return (
     eventName === "pull_request" &&
     repo.length > 0 &&
@@ -44,7 +44,7 @@ export function classifyCiRoute({
   ref,
 } = {}) {
   if (eventName === "pull_request") {
-    if (!nonEmptyString(repository)) {
+    if (!trimmedString(repository)) {
       throw new Error("Missing CI_REPOSITORY for pull_request route classification");
     }
     if (isAutoReleasePullRequest({ eventName, repository, headRepo, headRef, baseRef })) {
@@ -53,7 +53,7 @@ export function classifyCiRoute({
     return { route: "normal_pr", label: "Normal PR" };
   }
   if (eventName === "push") {
-    const normalizedRef = nonEmptyString(ref);
+    const normalizedRef = trimmedString(ref);
     if (normalizedRef && normalizedRef !== "refs/heads/main") {
       throw new Error(
         `Unsupported push ref "${normalizedRef}" for CI gate (expected refs/heads/main)`,
@@ -127,9 +127,7 @@ export function parseNeedsJobs(jobsInput) {
   const results = {};
   let contractsOutput;
   for (const [jobId, entry] of Object.entries(parsed)) {
-    if (typeof entry === "string") {
-      results[jobId] = entry;
-    } else if (entry && typeof entry === "object" && !Array.isArray(entry)) {
+    if (entry && typeof entry === "object" && !Array.isArray(entry)) {
       results[jobId] = entry.result;
       if (jobId === "quality_parity" && entry.outputs && typeof entry.outputs === "object") {
         contractsOutput = entry.outputs.contracts;
@@ -148,7 +146,6 @@ export function evaluateCiGate({
   headRepo,
   headRef,
   baseRef,
-  contractsChanged,
   jobs,
 } = {}) {
   const { route, label } = classifyCiRoute({
@@ -160,11 +157,7 @@ export function evaluateCiGate({
     baseRef,
   });
   const { results: actual, contractsOutput } = parseNeedsJobs(jobs);
-  const rawContracts =
-    contractsChanged !== undefined && contractsChanged !== null && contractsChanged !== ""
-      ? contractsChanged
-      : contractsOutput;
-  const parsedContracts = parseContractsChanged(rawContracts);
+  const parsedContracts = parseContractsChanged(contractsOutput);
   const expected = expectedJobResults({ route, contractsChanged: parsedContracts });
 
   const errors = [];
@@ -223,7 +216,6 @@ export function evaluateCiGateFromEnv(env = process.env) {
     headRepo: env.CI_HEAD_REPO,
     headRef: env.CI_HEAD_REF,
     baseRef: env.CI_BASE_REF,
-    contractsChanged: env.CI_CONTRACTS_CHANGED,
     jobs: env.CI_JOBS_JSON,
   });
 }
