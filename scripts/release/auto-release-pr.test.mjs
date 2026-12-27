@@ -785,11 +785,13 @@ test("updateProposal creates, updates existing auto-release, and enforces --forc
     gitAt(racerDir, "config", "user.name", "Racer");
     gitAt(racerDir, "config", "user.email", "racer@example.com");
 
+    let racerSha = null;
     const racingGit = (...args) => {
       if (args[0] === "push") {
         writeFileSync(join(racerDir, "CHANGELOG.md"), "# Changelog\n\n## 0.1.1\n\n- Concurrent edit\n");
         gitAt(racerDir, "add", "CHANGELOG.md");
         gitAt(racerDir, "commit", "-m", "chore: concurrent maintainer edit");
+        racerSha = gitAt(racerDir, "rev-parse", "HEAD");
         gitAt(racerDir, "push", "origin", "auto-release");
       }
       return git(...args);
@@ -805,8 +807,10 @@ test("updateProposal creates, updates existing auto-release, and enforces --forc
           read: readRepoFile,
           write: writeRepoFile,
         }),
-      /git push .* failed|stale info|rejected/,
+      /\[rejected\][\s\S]*stale info/,
     );
+    assert.ok(racerSha);
+    assert.equal(gitAt(remoteDir, "rev-parse", "refs/heads/auto-release"), racerSha);
   } finally {
     rmSync(workRoot, { recursive: true, force: true });
   }

@@ -1,5 +1,6 @@
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
+import { gunzipSync } from "node:zlib";
 import {
   appendFileSync,
   createWriteStream,
@@ -328,28 +329,111 @@ function defaultRun(command, args, options = {}) {
   return result.stdout;
 }
 
-export function listTarEntries(archivePath, run = defaultRun) {
-  const output = run("tar", ["-tzf", archivePath]);
-  return output
-    .split(/\r?\n/)
-    .filter((line) => line.length > 0);
+function readNullTerminatedAscii(buffer, start, end) {
+  let stop = start;
+  while (stop < end && buffer[stop] !== 0) stop += 1;
+  return buffer.subarray(start, stop).toString("utf8");
 }
 
-function assertRegularFileArchiveEntries(archivePath, expectedCount, run = defaultRun) {
-  const verboseOutput = run("tar", ["-tvzf", archivePath], {
-    env: { ...process.env, LC_ALL: "C", TZ: "UTC" },
-  });
-  const lines = verboseOutput.split(/\r?\n/).filter((line) => line.length > 0);
-  if (lines.length !== expectedCount) {
-    throw new Error(
-      `Archive entry count mismatch between listing (${expectedCount}) and metadata (${lines.length})`,
-    );
-  }
-  for (const line of lines) {
-    if (!line.startsWith("-")) {
-      throw new Error(`Core Source Bundle contains non-regular-file entry: ${line}`);
+function parseTarOctalOrBase256(buffer, start, end) {
+  if ((buffer[start] & 0x80) !== 0) {
+    let value = 0n;
+    for (let i = start + 1; i < end; i += 1) {
+      value = (value << 8n) | BigInt(buffer[i]);
     }
+    return Number(value);
   }
+  const text = readNullTerminatedAscii(buffer, start, end).trim();
+  if (!text) return 0;
+  if (!/^[0-7]+$/.test(text)) {
+    throw new Error(`Invalid tar octal field: "${text}"`);
+  }
+  return Number.parseInt(text, 8);
+}
+
+function verifyTarHeaderChecksum(header) {
+  const expected = parseTarOctalOrBase256(header, 148, 156);
+  let actual = 0;
+  for (let i = 0; i < 512; i += 1) {
+    actual += i >= 148 && i < 156 ? 0x20 : header[i];
+  }
+  if (actual !== expected) {
+    throw new Error(`Corrupted tar header checksum (expected ${expected}, got ${actual})`);
+  }
+}
+
+export function inspectTarGzEntries(archivePath) {
+  const tarBytes = gunzipSync(readFileSync(archivePath));
+  if (tarBytes.length % 512 !== 0) {
+    throw new Error(`Invalid tar archive length (${tarBytes.length} bytes)`);
+  }
+  const entries = [];
+  let offset = 0;
+  let pendingLongName = null;
+
+  while (offset < tarBytes.length) {
+    const header = tarBytes.subarray(offset, offset + 512);
+    offset += 512;
+
+    if (header.every((byte) => byte === 0)) {
+      while (offset < tarBytes.length) {
+        if (tarBytes[offset] !== 0) {
+          throw new Error("Unexpected trailing non-zero data after tar end-of-archive marker");
+        }
+        offset += 1;
+      }
+      break;
+    }
+
+    verifyTarHeaderChecksum(header);
+    const size = parseTarOctalOrBase256(header, 124, 136);
+    if (!Number.isSafeInteger(size) || size < 0) {
+      throw new Error(`Invalid tar entry size: ${size}`);
+    }
+    const paddedSize = Math.ceil(size / 512) * 512;
+    if (offset + paddedSize > tarBytes.length) {
+      throw new Error("Truncated tar entry payload");
+    }
+
+    const typeflag = String.fromCharCode(header[156]);
+    if (typeflag === "L") {
+      pendingLongName = readNullTerminatedAscii(tarBytes, offset, offset + size);
+      offset += paddedSize;
+      continue;
+    }
+
+    const rawName = readNullTerminatedAscii(header, 0, 100);
+    const magic = readNullTerminatedAscii(header, 257, 263);
+    const prefix = magic === "ustar" ? readNullTerminatedAscii(header, 345, 500) : "";
+    const entryName =
+      pendingLongName !== null ? pendingLongName : prefix ? `${prefix}/${rawName}` : rawName;
+    pendingLongName = null;
+
+    if (typeflag !== "0" && typeflag !== "\0") {
+      throw new Error(
+        `Core Source Bundle contains non-regular-file entry "${entryName}" (typeflag=${JSON.stringify(typeflag)})`,
+      );
+    }
+    const linkname = readNullTerminatedAscii(header, 157, 257);
+    if (linkname.length > 0) {
+      throw new Error(
+        `Core Source Bundle contains linked entry "${entryName}" -> "${linkname}"`,
+      );
+    }
+
+    entries.push(entryName);
+    offset += paddedSize;
+  }
+
+  return entries;
+}
+
+export function listTarEntries(archivePath, run = null) {
+  if (!run) {
+    return inspectTarGzEntries(archivePath);
+  }
+  const output = run("tar", ["-tzf", archivePath]);
+  return output.split(/\r?\n/).filter((line) => line.length > 0);
 }
 
 export function verifySourceBundle({
@@ -363,8 +447,7 @@ export function verifySourceBundle({
   if (!existsSync(resolvedArchive)) {
     throw new Error(`Core Source Bundle not found: ${resolvedArchive}`);
   }
-  const rawEntries = listTarEntries(resolvedArchive, run);
-  assertRegularFileArchiveEntries(resolvedArchive, rawEntries.length, run);
+  const rawEntries = inspectTarGzEntries(resolvedArchive);
   const entries = validateBundleEntries(rawEntries);
 
   const extractDir = mkdtempSync(join(tmpBase, "receiver-core-source-verify-"));

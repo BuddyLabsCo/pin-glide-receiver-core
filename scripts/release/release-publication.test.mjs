@@ -877,20 +877,37 @@ test("githubApi routes api vs uploads hosts, scopes 404->null strictly to tags, 
       contentType: "text/plain; charset=utf-8",
     });
     assert.deepEqual(uploaded, { id: 42 });
+    await assert.rejects(() => api("GET", "/releases/999"), /GitHub GET \/releases\/999 failed \(404\)/);
+
+    assert.equal(requests[0].url, `https://api.github.com/repos/${REPO}/git/ref/tags/v0.1.0`);
+    assert.equal(requests[1].url, `https://api.github.com/repos/${REPO}/releases/assets/12`);
     assert.equal(
       requests[2].url,
       `https://uploads.github.com/repos/${REPO}/releases/1/assets?name=SHA256SUMS.txt`,
     );
     assert.equal(requests[2].init.method, "POST");
     assert.equal(requests[2].init.redirect, "error");
-
-    await assert.rejects(() => api("GET", "/releases/999"), /GitHub GET \/releases\/999 failed \(404\)/);
+    assert.equal(requests[3].url, `https://api.github.com/repos/${REPO}/releases/999`);
   } finally {
     globalThis.fetch = originalFetch;
   }
 
-  for (const flag of ["--dir", "--source", "--output"]) {
-    assert.throws(() => parseCliArgs(["publish", flag]), new RegExp(`Missing value for option ${flag}`));
-  }
+  assert.throws(() => parseCliArgs(["publish", "--dir"]), /Missing value for option --dir/);
+  assert.throws(
+    () => parseCliArgs(["record-windows-verification", "--source"]),
+    /Missing value for option --source/,
+  );
+  assert.throws(
+    () => parseCliArgs(["record-windows-verification", "--output"]),
+    /Missing value for option --output/,
+  );
+  assert.throws(
+    () => parseCliArgs(["publish", "--source", "foo.tar.gz"]),
+    /Option --source is only valid for record-windows-verification/,
+  );
+  assert.throws(
+    () => parseCliArgs(["prepare", "--output", "out.json"]),
+    /Option --output is only valid for record-windows-verification/,
+  );
   assert.throws(() => parseCliArgs(["publish", "--bogus"]), /Unknown option/);
 });

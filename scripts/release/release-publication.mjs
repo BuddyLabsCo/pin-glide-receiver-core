@@ -519,9 +519,15 @@ export function parseCliArgs(argv) {
       parsed.directory = resolve(requireOptionValue(rest, index, "--dir"));
       index += 1;
     } else if (arg === "--source") {
+      if (command !== "record-windows-verification") {
+        throw new Error(`Option --source is only valid for record-windows-verification`);
+      }
       parsed.sourcePath = resolve(requireOptionValue(rest, index, "--source"));
       index += 1;
     } else if (arg === "--output") {
+      if (command !== "record-windows-verification") {
+        throw new Error(`Option --output is only valid for record-windows-verification`);
+      }
       parsed.outputPath = resolve(requireOptionValue(rest, index, "--output"));
       index += 1;
     } else {

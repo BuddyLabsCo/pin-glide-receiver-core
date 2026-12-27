@@ -15,6 +15,7 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
+import { gzipSync } from "node:zlib";
 import {
   collectContractedFiles,
   createDeterministicTarGz,
@@ -298,7 +299,37 @@ test("collectContractedFiles and validateBundleEntries fail loudly on missing, s
   }
 });
 
-test("verifySourceBundle rejects crafted traversal paths and symlink entries before extraction", () => {
+function createCraftedTarGz(entries) {
+  const blocks = [];
+  for (const { name, typeflag = "0", linkname = "", content = "" } of entries) {
+    const payload = Buffer.from(content);
+    const header = Buffer.alloc(512, 0);
+    header.write(name, 0, 100, "utf8");
+    header.write("0000644\0", 100, 8, "ascii");
+    header.write("0000000\0", 108, 8, "ascii");
+    header.write("0000000\0", 116, 8, "ascii");
+    header.write(`${payload.length.toString(8).padStart(11, "0")}\0`, 124, 12, "ascii");
+    header.write("00000000000\0", 136, 12, "ascii");
+    header.fill(0x20, 148, 156);
+    header[156] = typeflag.charCodeAt(0);
+    header.write(linkname, 157, 100, "utf8");
+    header.write("ustar\0", 257, 6, "ascii");
+    header.write("00", 263, 2, "ascii");
+    let sum = 0;
+    for (let i = 0; i < 512; i += 1) sum += header[i];
+    header.write(`${sum.toString(8).padStart(6, "0")}\0 `, 148, 8, "ascii");
+    blocks.push(header);
+    if (payload.length > 0) {
+      const padded = Buffer.alloc(Math.ceil(payload.length / 512) * 512, 0);
+      payload.copy(padded);
+      blocks.push(padded);
+    }
+  }
+  blocks.push(Buffer.alloc(1024, 0));
+  return gzipSync(Buffer.concat(blocks));
+}
+
+test("verifySourceBundle rejects crafted traversal paths, symlinks, and hardlinks before extraction", () => {
   const dir = mkdtempSync(join(tmpdir(), "source-bundle-crafted-"));
   try {
     const validEntries = [
@@ -314,24 +345,22 @@ test("verifySourceBundle rejects crafted traversal paths and symlink entries bef
       "scripts/ffi/build-apple.mjs",
     ];
 
-    // 1. Archive whose raw entry contains `vendor/../Cargo.toml` (which posix.normalize would hide).
+    // 1. Real tar.gz whose raw entry contains `vendor/../Cargo.toml` (which posix.normalize would hide).
     const traversalArchive = join(dir, "traversal.tar.gz");
-    writeFileSync(traversalArchive, "placeholder");
+    writeFileSync(
+      traversalArchive,
+      createCraftedTarGz([
+        { name: "vendor/../Cargo.toml", content: "[workspace]\n" },
+        ...validEntries.slice(1).map((name) => ({ name, content: "x\n" })),
+      ]),
+    );
     let extractedTraversal = false;
     assert.throws(
       () =>
         verifySourceBundle({
           archivePath: traversalArchive,
-          run: (cmd, args) => {
-            if (cmd === "tar" && args[0] === "-tzf") {
-              return ["vendor/../Cargo.toml", ...validEntries.slice(1)].join("\n");
-            }
-            if (cmd === "tar" && args[0] === "-tvzf") {
-              return validEntries.map((e) => `-rw-r--r-- 0/0 1 1970-01-01 00:00 ${e}`).join("\n");
-            }
-            if (cmd === "tar" && args[0] === "-xzf") {
-              extractedTraversal = true;
-            }
+          run: () => {
+            extractedTraversal = true;
             return "";
           },
         }),
@@ -339,30 +368,51 @@ test("verifySourceBundle rejects crafted traversal paths and symlink entries bef
     );
     assert.equal(extractedTraversal, false);
 
-    // 2. Real tar.gz containing a symlink at an allowed path must be rejected before extraction.
+    // 2. Real tar.gz containing a symlink (`typeflag = "2"`) at an allowed path must be rejected before extraction.
     const symlinkArchive = join(dir, "symlink.tar.gz");
-    const py = spawnSync(
-      "python3",
-      [
-        "-c",
-        `
-import io, sys, tarfile
-out = sys.argv[1]
-with tarfile.open(out, "w:gz") as tf:
-    info = tarfile.TarInfo("Cargo.toml")
-    info.type = tarfile.SYMTYPE
-    info.linkname = "/etc/passwd"
-    tf.addfile(info)
-`,
-        symlinkArchive,
-      ],
-      { encoding: "utf8" },
+    writeFileSync(
+      symlinkArchive,
+      createCraftedTarGz([
+        { name: "Cargo.toml", typeflag: "2", linkname: "/etc/passwd" },
+        ...validEntries.slice(1).map((name) => ({ name, content: "x\n" })),
+      ]),
     );
-    assert.equal(py.status, 0, py.stderr);
+    let extractedSymlink = false;
     assert.throws(
-      () => verifySourceBundle({ archivePath: symlinkArchive }),
+      () =>
+        verifySourceBundle({
+          archivePath: symlinkArchive,
+          run: () => {
+            extractedSymlink = true;
+            return "";
+          },
+        }),
       /non-regular-file entry/,
     );
+    assert.equal(extractedSymlink, false);
+
+    // 3. Real tar.gz containing a hardlink (`typeflag = "1"`) must be rejected cross-platform before extraction.
+    const hardlinkArchive = join(dir, "hardlink.tar.gz");
+    writeFileSync(
+      hardlinkArchive,
+      createCraftedTarGz([
+        { name: "Cargo.toml", typeflag: "1", linkname: "Cargo.lock" },
+        ...validEntries.slice(1).map((name) => ({ name, content: "x\n" })),
+      ]),
+    );
+    let extractedHardlink = false;
+    assert.throws(
+      () =>
+        verifySourceBundle({
+          archivePath: hardlinkArchive,
+          run: () => {
+            extractedHardlink = true;
+            return "";
+          },
+        }),
+      /non-regular-file entry/,
+    );
+    assert.equal(extractedHardlink, false);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
