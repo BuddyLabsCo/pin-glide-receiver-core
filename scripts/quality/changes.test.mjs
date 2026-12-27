@@ -4,6 +4,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import {
   classifyPaths,
   detectChanges,
@@ -13,6 +14,7 @@ import {
 } from "./changes.mjs";
 
 const ZERO_SHA = "0000000000000000000000000000000000000000";
+const CHANGES_SCRIPT_PATH = fileURLToPath(new URL("./changes.mjs", import.meta.url));
 
 function git(cwd, args) {
   const result = spawnSync("git", args, {
@@ -36,7 +38,7 @@ function writeRel(root, relPath, content) {
   writeFileSync(fullPath, content);
 }
 
-test("parseNulPaths and classifyPaths handle spaces, quotes, and special filenames", () => {
+test("parseNulPaths and classifyPaths handle spaces, quotes, special filenames, and all category boundaries", () => {
   const raw = [
     'scripts/contracts/spec with spaces "v1".json',
     "crates/receiver core/Cargo.toml",
@@ -69,6 +71,24 @@ test("parseNulPaths and classifyPaths handle spaces, quotes, and special filenam
     release: true,
   });
 
+  assert.deepEqual(classifyPaths(["scripts/release/release-publication.mjs"]), {
+    contracts: false,
+    advisories: false,
+    release: true,
+  });
+
+  assert.deepEqual(classifyPaths([".github/workflows/auto-release-pr.yml"]), {
+    contracts: false,
+    advisories: false,
+    release: true,
+  });
+
+  assert.deepEqual(classifyPaths([".github/workflows/release.yml"]), {
+    contracts: false,
+    advisories: false,
+    release: true,
+  });
+
   assert.deepEqual(classifyPaths(["Cargo.lock"]), {
     contracts: true,
     advisories: true,
@@ -79,12 +99,6 @@ test("parseNulPaths and classifyPaths handle spaces, quotes, and special filenam
     contracts: true,
     advisories: true,
     release: false,
-  });
-
-  assert.deepEqual(classifyPaths([".github/workflows/release.yml"]), {
-    contracts: false,
-    advisories: false,
-    release: true,
   });
 
   assert.deepEqual(classifyPaths(["deny.toml"]), {
@@ -173,7 +187,22 @@ test("detectChanges fails open to true for all categories when SHAs are missing 
   assert.equal(warnings.length, 4);
 });
 
-test("detectChanges works end-to-end against a real git repository with spaced and special filenames", () => {
+test("parseCliArgs rejects missing or flag-like option values while allowing empty --base/--head for fail-open", () => {
+  assert.throws(() => parseCliArgs(["--base", "--head", "abc"]), /Missing value for option --base/);
+  assert.throws(() => parseCliArgs(["--head", "--root", "/tmp"]), /Missing value for option --head/);
+  assert.throws(() => parseCliArgs(["--root", "--github-output"]), /Missing value for option --root/);
+  assert.throws(
+    () => parseCliArgs(["--github-output", "-x"]),
+    /Missing value for option --github-output/,
+  );
+  assert.throws(() => parseCliArgs(["--cwd", "/tmp"]), /Unknown option: --cwd/);
+
+  const emptyBase = parseCliArgs(["--base", "", "--head", "1111111111111111111111111111111111111111"]);
+  assert.equal(emptyBase.baseSha, "");
+  assert.equal(emptyBase.headSha, "1111111111111111111111111111111111111111");
+});
+
+test("detectChanges works end-to-end against a real git repository regardless of caller cwd", () => {
   const dir = mkdtempSync(join(tmpdir(), "quality-changes-git-"));
   try {
     git(dir, ["init"]);
@@ -218,7 +247,7 @@ test("detectChanges works end-to-end against a real git repository with spaced a
     const cli = spawnSync(
       process.execPath,
       [
-        join(process.cwd(), "scripts/quality/changes.mjs"),
+        CHANGES_SCRIPT_PATH,
         "--base",
         firstSha,
         "--head",
@@ -228,7 +257,7 @@ test("detectChanges works end-to-end against a real git repository with spaced a
         "--github-output",
         outPath,
       ],
-      { encoding: "utf8" },
+      { cwd: tmpdir(), encoding: "utf8" },
     );
     assert.equal(cli.status, 0, cli.stderr);
     assert.equal(cli.stdout, "contracts=true\nadvisories=false\nrelease=false\n");

@@ -106,6 +106,55 @@ test("repository tools.lock.json pins Linux, Windows, and macOS cargo-deny targe
   );
 });
 
+test("validateToolsLock rejects missing targets, insecure URLs, path-traversal assets, bad digests, and unpinned nightly dates", () => {
+  const validHash = "a".repeat(64);
+
+  const missingTag = makeLockWithHash(validHash);
+  delete missingTag.cargoDeny.tag;
+  assert.throws(() => validateToolsLock(missingTag), /Missing cargoDeny\.tag/);
+
+  const missingTarget = makeLockWithHash(validHash);
+  delete missingTarget.cargoDeny.targets["darwin-arm64"];
+  assert.throws(() => validateToolsLock(missingTarget), /Missing cargoDeny\.targets\.darwin-arm64/);
+
+  const httpUrl = makeLockWithHash(validHash);
+  httpUrl.cargoDeny.targets["linux-x64"].url = "http://insecure.invalid/linux.tar.gz";
+  assert.throws(() => validateToolsLock(httpUrl), /Invalid URL for cargoDeny\.targets\.linux-x64/);
+
+  const traversalAsset = makeLockWithHash(validHash);
+  traversalAsset.cargoDeny.targets["linux-x64"].asset = "../escape.tar.gz";
+  assert.throws(
+    () => validateToolsLock(traversalAsset),
+    /Invalid asset filename for cargoDeny\.targets\.linux-x64/,
+  );
+
+  const badExecutable = makeLockWithHash(validHash);
+  badExecutable.cargoDeny.targets["win32-x64"].executable = "bin/cargo-deny.exe";
+  assert.throws(
+    () => validateToolsLock(badExecutable),
+    /Invalid executable for cargoDeny\.targets\.win32-x64/,
+  );
+
+  const badDigest = makeLockWithHash(validHash);
+  badDigest.cargoDeny.targets["linux-x64"].sha256 = "not-hex";
+  assert.throws(
+    () => validateToolsLock(badDigest),
+    /Invalid SHA-256 digest for cargoDeny\.targets\.linux-x64/,
+  );
+
+  const floatingNightly = makeLockWithHash(validHash);
+  floatingNightly.rustdocNightly.toolchain = "nightly";
+  assert.throws(() => validateToolsLock(floatingNightly), /Expected pinned nightly-YYYY-MM-DD/);
+
+  const missingDate = makeLockWithHash(validHash);
+  delete missingDate.rustdocNightly.date;
+  assert.throws(() => validateToolsLock(missingDate), /Expected YYYY-MM-DD rustdocNightly\.date/);
+
+  const mismatchedDate = makeLockWithHash(validHash);
+  mismatchedDate.rustdocNightly.date = "2026-01-01";
+  assert.throws(() => validateToolsLock(mismatchedDate), /does not match rustdocNightly\.toolchain/);
+});
+
 test("installCargoDeny verifies SHA-256, extracts binary, updates GITHUB_PATH, and reuses cached installs", async () => {
   const dir = mkdtempSync(join(tmpdir(), "quality-install-ok-"));
   try {
@@ -138,7 +187,6 @@ test("installCargoDeny verifies SHA-256, extracts binary, updates GITHUB_PATH, a
     assert.equal(existsSync(join(binDir, "cargo-deny")), true);
     assert.equal(readFileSync(githubPath, "utf8"), `${binDir}\n`);
 
-    // Second invocation reuses verified binary without redownloading or duplicating GITHUB_PATH.
     const second = await installCargoDeny({
       lock,
       platform: "linux",
@@ -259,6 +307,7 @@ test("installNightlyToolchain installs pinned minimal nightly on demand and reus
 test("installTools and parseCliArgs reject unknown tools and options", async () => {
   const lock = makeLockWithHash("a".repeat(64));
   await assert.rejects(() => installTools({ tools: ["slint-lsp"], lock }), /Unknown tool/);
+  await assert.rejects(() => installTools({ tools: ["parity"], lock }), /Unknown tool/);
   assert.throws(() => parseCliArgs(["--unknown"]), /Unknown option/);
   assert.throws(() => parseCliArgs(["--bin-dir"]), /Missing value for option --bin-dir/);
 

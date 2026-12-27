@@ -1,11 +1,18 @@
-import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync, readdirSync } from "node:fs";
-import { delimiter, join, relative, resolve } from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
-import { DEFAULT_BIN_DIR, DEFAULT_LOCKFILE } from "./install-tools.mjs";
+import { join, relative, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
+import {
+  DEFAULT_ROOT,
+  prependPathEnv,
+  requireOptionValue,
+  resolveBinDir,
+  runCommand,
+  stripRustCommentsAndStrings,
+} from "./common.mjs";
+import { DEFAULT_LOCKFILE } from "./install-tools.mjs";
 import { DEFAULT_PARITY_MANIFEST, runParityCheck } from "./parity.mjs";
 
-export const DEFAULT_ROOT = fileURLToPath(new URL("../../", import.meta.url));
+export { DEFAULT_ROOT, stripRustCommentsAndStrings };
 export const MAX_RUST_LINES = 500;
 
 export const HANDWRITTEN_RUST_DIRS = ["crates/receiver-core", "crates/receiver-core-ffi"];
@@ -42,6 +49,7 @@ export const DEPENDENCY_ALLOWLISTS = {
     buildRegistry: new Set(),
     workspaceNormal: new Set(["pin-glide-http", "pin-glide-wss"]),
     workspaceDev: new Set(),
+    workspaceBuild: new Set(),
   },
   "receiver-core-ffi": {
     normalRegistry: new Set(["qrcode", "thiserror", "time", "uniffi", "zeroize"]),
@@ -49,6 +57,7 @@ export const DEPENDENCY_ALLOWLISTS = {
     buildRegistry: new Set(),
     workspaceNormal: new Set(["receiver-core"]),
     workspaceDev: new Set(),
+    workspaceBuild: new Set(),
   },
 };
 
@@ -56,21 +65,6 @@ const FORBIDDEN_CORE_FFI_FEATURES = new Set(["development-transport", "test-supp
 
 function normalizePosix(relPath) {
   return relPath.split("\\").join("/");
-}
-
-function defaultRun(command, args, options = {}) {
-  const result = spawnSync(command, args, {
-    encoding: "utf8",
-    maxBuffer: 64 * 1024 * 1024,
-    stdio: ["ignore", "pipe", "pipe"],
-    ...options,
-  });
-  if (result.error) throw result.error;
-  if (result.status !== 0) {
-    const detail = [result.stderr, result.stdout].filter(Boolean).join("\n").trim();
-    throw new Error(`${command} ${args.join(" ")} failed (${result.status}): ${detail}`);
-  }
-  return result.stdout;
 }
 
 function collectRustFiles(rootDir, relDir) {
@@ -120,121 +114,6 @@ export function checkLineLimits({
   return { ok: violations.length === 0, checkedCount, violations };
 }
 
-export function stripRustCommentsAndStrings(source) {
-  let out = "";
-  let i = 0;
-  const len = source.length;
-  let blockCommentDepth = 0;
-
-  while (i < len) {
-    const ch = source[i];
-    const next = source[i + 1];
-
-    if (blockCommentDepth > 0) {
-      if (ch === "/" && next === "*") {
-        blockCommentDepth += 1;
-        out += "  ";
-        i += 2;
-      } else if (ch === "*" && next === "/") {
-        blockCommentDepth -= 1;
-        out += "  ";
-        i += 2;
-      } else {
-        out += ch === "\n" ? "\n" : " ";
-        i += 1;
-      }
-      continue;
-    }
-
-    if (ch === "/" && next === "/") {
-      while (i < len && source[i] !== "\n") {
-        out += " ";
-        i += 1;
-      }
-      continue;
-    }
-
-    if (ch === "/" && next === "*") {
-      blockCommentDepth = 1;
-      out += "  ";
-      i += 2;
-      continue;
-    }
-
-    // Raw strings: r"...", r#"..."#, br"...", br#"..."#, cr"..."
-    if (
-      (ch === "r" || ((ch === "b" || ch === "c") && next === "r")) &&
-      (i === 0 || !/[A-Za-z0-9_]/.test(source[i - 1]))
-    ) {
-      const prefixLen = ch === "r" ? 1 : 2;
-      let j = i + prefixLen;
-      let hashes = 0;
-      while (j < len && source[j] === "#") {
-        hashes += 1;
-        j += 1;
-      }
-      if (j < len && source[j] === '"') {
-        const closing = `"${"#".repeat(hashes)}`;
-        out += " ".repeat(j - i + 1);
-        i = j + 1;
-        while (i < len) {
-          if (source.startsWith(closing, i)) {
-            out += " ".repeat(closing.length);
-            i += closing.length;
-            break;
-          }
-          out += source[i] === "\n" ? "\n" : " ";
-          i += 1;
-        }
-        continue;
-      }
-    }
-
-    // Normal or byte string literals: "..." / b"..." / c"..."
-    if (ch === '"') {
-      out += " ";
-      i += 1;
-      while (i < len) {
-        if (source[i] === "\\" && i + 1 < len) {
-          out += source[i + 1] === "\n" ? " \n" : "  ";
-          i += 2;
-          continue;
-        }
-        if (source[i] === '"') {
-          out += " ";
-          i += 1;
-          break;
-        }
-        out += source[i] === "\n" ? "\n" : " ";
-        i += 1;
-      }
-      continue;
-    }
-
-    // Char literals (avoiding Rust lifetimes like `'a` or `'static`)
-    if (ch === "'" && i + 2 < len) {
-      if (next === "\\" && i + 3 < len) {
-        let j = i + 2;
-        while (j < len && source[j] !== "'" && source[j] !== "\n") j += 1;
-        if (j < len && source[j] === "'") {
-          out += " ".repeat(j - i + 1);
-          i = j + 1;
-          continue;
-        }
-      } else if (next !== "\n" && next !== "'" && source[i + 2] === "'") {
-        out += "   ";
-        i += 3;
-        continue;
-      }
-    }
-
-    out += ch;
-    i += 1;
-  }
-
-  return out;
-}
-
 function lineNumberAt(text, offset) {
   let line = 1;
   for (let i = 0; i < offset; i += 1) {
@@ -247,18 +126,50 @@ export function findFfiWildcardViolations(source, fileLabel = "<memory>") {
   const cleaned = stripRustCommentsAndStrings(source);
   const violations = [];
 
-  // 1. Forbidden match wildcard arms: `_ =>` or `_ if <guard> =>`
-  const matchWildcard = /(?:^|[\s{,|;])_\s*(?:if\b[^;{}]*?)?=>/gm;
+  // 1. Forbidden match wildcard arms: `_ =>`, `_ if cond =>`, `_ if { cond } =>`
+  const matchWildcard = /(?:^|[\s{,|;])(_)\s*(?:=>|if\b(?:[^{};]|{[^{}]*})*=>)/gm;
   for (const match of cleaned.matchAll(matchWildcard)) {
-    const line = lineNumberAt(cleaned, match.index);
+    const tokenOffset = match.index + match[0].indexOf("_");
+    const line = lineNumberAt(cleaned, tokenOffset);
     violations.push(`${fileLabel}:${line}: forbidden match wildcard (\`_ =>\`)`);
   }
 
-  // 2. Forbidden struct/tuple pattern or struct update wildcards: `{ .. }`, `{ a, .. }`, `{ a, ..base }`, `(a, ..)`
-  const structWildcard = /(?:[{,]\s*\.\.(?!=)|[(,]\s*\.\.\s*\))/gm;
-  for (const match of cleaned.matchAll(structWildcard)) {
-    const line = lineNumberAt(cleaned, match.index);
-    violations.push(`${fileLabel}:${line}: forbidden struct/tuple wildcard (\`..\`)`);
+  // 2. Forbidden struct/tuple pattern or struct update wildcards:
+  //    Inside `{ ... }`: `{ .. }`, `{ a, .. }`, `{ a, ..base }`.
+  //    Inside `( ... )`: `(.., last)`, `(first, ..)`, `(first, .., last)`, `(..)`.
+  //    Does not flag ranges like `0..7`, `&slice[..n]`, `0..=10`, or `foo(a, ..end)`.
+  const delimiters = [];
+  for (let i = 0; i < cleaned.length; i += 1) {
+    const ch = cleaned[i];
+    if (ch === "{" || ch === "(" || ch === "[") {
+      delimiters.push(ch);
+      continue;
+    }
+    if (ch === "}" || ch === ")" || ch === "]") {
+      delimiters.pop();
+      continue;
+    }
+    if (ch === "." && cleaned[i + 1] === "." && cleaned[i + 2] !== "=" && cleaned[i + 2] !== ".") {
+      let prevIdx = i - 1;
+      while (prevIdx >= 0 && /\s/.test(cleaned[prevIdx])) prevIdx -= 1;
+      let nextIdx = i + 2;
+      while (nextIdx < cleaned.length && /\s/.test(cleaned[nextIdx])) nextIdx += 1;
+
+      const prevCh = prevIdx >= 0 ? cleaned[prevIdx] : "";
+      const nextCh = nextIdx < cleaned.length ? cleaned[nextIdx] : "";
+      const enclosing = delimiters[delimiters.length - 1] ?? "";
+
+      const isStructWildcard =
+        enclosing === "{" && (prevCh === "{" || prevCh === ",") && (nextCh === "}" || /[A-Za-z_]/.test(nextCh));
+      const isTupleWildcard =
+        enclosing === "(" && (prevCh === "(" || prevCh === ",") && (nextCh === "," || nextCh === ")");
+
+      if (isStructWildcard || isTupleWildcard) {
+        const line = lineNumberAt(cleaned, i);
+        violations.push(`${fileLabel}:${line}: forbidden struct/tuple wildcard (\`..\`)`);
+      }
+      i += 1;
+    }
   }
 
   return violations;
@@ -279,7 +190,7 @@ export function checkFfiWildcards({
 
 export function checkSource({
   rootDir = DEFAULT_ROOT,
-  run = defaultRun,
+  run = runCommand,
   skipFmt = false,
 } = {}) {
   if (!skipFmt) {
@@ -327,8 +238,21 @@ function collectTransitiveIds(startId, resolveById) {
 
 export function validateDependenciesMetadata(metadata, { rootDir = DEFAULT_ROOT } = {}) {
   const errors = [];
-  if (!metadata || !Array.isArray(metadata.packages) || !Array.isArray(metadata.workspace_members)) {
-    return { ok: false, errors: ["Invalid cargo metadata payload: missing packages or workspace_members"] };
+  if (
+    !metadata ||
+    !Array.isArray(metadata.packages) ||
+    !Array.isArray(metadata.workspace_members)
+  ) {
+    return {
+      ok: false,
+      errors: ["Invalid cargo metadata payload: missing packages or workspace_members"],
+    };
+  }
+  if (!metadata.resolve || !Array.isArray(metadata.resolve.nodes)) {
+    return {
+      ok: false,
+      errors: ["Invalid cargo metadata payload: missing resolve.nodes"],
+    };
   }
 
   const packagesById = new Map(metadata.packages.map((pkg) => [pkg.id, pkg]));
@@ -378,9 +302,16 @@ export function validateDependenciesMetadata(metadata, { rootDir = DEFAULT_ROOT 
           errors.push(`Unallowlisted ${kind} registry dependency "${dep.name}" in ${crateName}`);
         }
       } else {
-        const set = kind === "dev" ? allow.workspaceDev : allow.workspaceNormal;
+        const set =
+          kind === "dev"
+            ? allow.workspaceDev
+            : kind === "build"
+              ? allow.workspaceBuild
+              : allow.workspaceNormal;
         if (!set.has(dep.name)) {
-          errors.push(`Unallowlisted ${kind} workspace/path dependency "${dep.name}" in ${crateName}`);
+          errors.push(
+            `Unallowlisted ${kind} workspace/path dependency "${dep.name}" in ${crateName}`,
+          );
         }
       }
     }
@@ -392,7 +323,11 @@ export function validateDependenciesMetadata(metadata, { rootDir = DEFAULT_ROOT 
 
   if (corePkg) {
     for (const dep of corePkg.dependencies ?? []) {
-      if (dep.name === "receiver-core-ffi" || dep.name === "uniffi" || dep.name.startsWith("uniffi_")) {
+      if (
+        dep.name === "receiver-core-ffi" ||
+        dep.name === "uniffi" ||
+        dep.name.startsWith("uniffi_")
+      ) {
         errors.push(`receiver-core must never depend on "${dep.name}"`);
       }
       if (dep.name === "pin-glide-http" && (dep.kind ?? "normal") === "normal") {
@@ -424,24 +359,19 @@ export function validateDependenciesMetadata(metadata, { rootDir = DEFAULT_ROOT 
         errors.push(`receiver-core-ffi must never declare feature "${featName}"`);
       }
       for (const target of targets ?? []) {
-        if (
-          target.includes("development-transport") ||
-          target.includes("test-support")
-        ) {
-          errors.push(
-            `receiver-core-ffi feature "${featName}" must never forward "${target}"`,
-          );
+        if (target.includes("development-transport") || target.includes("test-support")) {
+          errors.push(`receiver-core-ffi feature "${featName}" must never forward "${target}"`);
         }
       }
     }
   }
 
   // Resolved graph checks: zero native-tls, transitive isolation, default feature hygiene.
-  const resolveNodes = metadata.resolve?.nodes ?? [];
+  const resolveNodes = metadata.resolve.nodes;
   const resolveById = new Map(resolveNodes.map((node) => [node.id, node]));
 
   for (const pkg of metadata.packages) {
-    if (pkg.name === "native-tls" || pkg.name.includes("native-tls")) {
+    if (pkg.name.includes("native-tls")) {
       errors.push(`Forbidden native-tls package present in metadata: ${pkg.id}`);
     }
   }
@@ -483,7 +413,7 @@ export function validateDependenciesMetadata(metadata, { rootDir = DEFAULT_ROOT 
 
 export function checkDependencies({
   rootDir = DEFAULT_ROOT,
-  run = defaultRun,
+  run = runCommand,
 } = {}) {
   const stdout = run("cargo", ["metadata", "--locked", "--format-version", "1"], { cwd: rootDir });
   const metadata = JSON.parse(stdout);
@@ -498,7 +428,7 @@ export function checkDependencies({
 
 export function checkLint({
   rootDir = DEFAULT_ROOT,
-  run = defaultRun,
+  run = runCommand,
 } = {}) {
   const invocations = [
     ["clippy", "--locked", "-p", "receiver-core", "--all-targets", "--", "-D", "warnings"],
@@ -537,15 +467,11 @@ export function checkLint({
 
 export function checkAdvisories({
   rootDir = DEFAULT_ROOT,
-  binDir = process.env.QUALITY_TOOLS_BIN_DIR
-    ? resolve(process.env.QUALITY_TOOLS_BIN_DIR)
-    : DEFAULT_BIN_DIR,
-  run = defaultRun,
+  binDir = resolveBinDir(),
+  baseEnv = process.env,
+  run = runCommand,
 } = {}) {
-  const env = { ...process.env };
-  if (binDir && existsSync(binDir)) {
-    env.PATH = `${binDir}${delimiter}${env.PATH ?? ""}`;
-  }
+  const env = binDir && existsSync(binDir) ? prependPathEnv(baseEnv, binDir) : { ...baseEnv };
   run("cargo", ["deny", "--locked", "check", "advisories"], { cwd: rootDir, env });
   return { ok: true };
 }
@@ -561,31 +487,21 @@ export function parseCliArgs(argv) {
     rootDir: DEFAULT_ROOT,
     lockfilePath: DEFAULT_LOCKFILE,
     parityPath: null,
-    binDir: process.env.QUALITY_TOOLS_BIN_DIR
-      ? resolve(process.env.QUALITY_TOOLS_BIN_DIR)
-      : DEFAULT_BIN_DIR,
+    binDir: resolveBinDir(),
   };
   for (let index = 0; index < rest.length; index += 1) {
     const arg = rest[index];
     if (arg === "--root") {
-      const value = rest[index + 1];
-      if (!value || value.startsWith("-")) throw new Error("Missing value for option --root");
-      parsed.rootDir = resolve(value);
+      parsed.rootDir = resolve(requireOptionValue(rest, index, "--root"));
       index += 1;
     } else if (arg === "--lockfile") {
-      const value = rest[index + 1];
-      if (!value || value.startsWith("-")) throw new Error("Missing value for option --lockfile");
-      parsed.lockfilePath = resolve(value);
+      parsed.lockfilePath = resolve(requireOptionValue(rest, index, "--lockfile"));
       index += 1;
     } else if (arg === "--parity") {
-      const value = rest[index + 1];
-      if (!value || value.startsWith("-")) throw new Error("Missing value for option --parity");
-      parsed.parityPath = resolve(value);
+      parsed.parityPath = resolve(requireOptionValue(rest, index, "--parity"));
       index += 1;
     } else if (arg === "--bin-dir") {
-      const value = rest[index + 1];
-      if (!value || value.startsWith("-")) throw new Error("Missing value for option --bin-dir");
-      parsed.binDir = resolve(value);
+      parsed.binDir = resolve(requireOptionValue(rest, index, "--bin-dir"));
       index += 1;
     } else {
       throw new Error(`Unknown option: ${arg}`);

@@ -1,4 +1,3 @@
-import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   appendFileSync,
@@ -13,16 +12,36 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { basename, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import {
+  DEFAULT_BIN_DIR,
+  DEFAULT_ROOT,
+  requireOptionValue,
+  resolveBinDir,
+  runCommand,
+} from "./common.mjs";
 
-export const DEFAULT_ROOT = fileURLToPath(new URL("../../", import.meta.url));
+export { DEFAULT_BIN_DIR, DEFAULT_ROOT };
 export const DEFAULT_LOCKFILE = fileURLToPath(new URL("./tools.lock.json", import.meta.url));
-export const DEFAULT_BIN_DIR = join(DEFAULT_ROOT, "target", "quality-tools", "bin");
 
 const SHA256_PATTERN = /^[0-9a-f]{64}$/;
-const NIGHTLY_TOOLCHAIN_PATTERN = /^nightly-\d{4}-\d{2}-\d{2}$/;
+const DATE_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
+const NIGHTLY_TOOLCHAIN_PATTERN = /^nightly-(\d{4}-\d{2}-\d{2})$/;
 const CARGO_DENY_MARKER = ".cargo-deny.installed.json";
+
+function isSafeFilename(name) {
+  return (
+    typeof name === "string" &&
+    name.trim().length > 0 &&
+    name === name.trim() &&
+    name !== "." &&
+    name !== ".." &&
+    !name.includes("/") &&
+    !name.includes("\\") &&
+    basename(name) === name
+  );
+}
 
 export function loadToolsLock(lockfilePath = DEFAULT_LOCKFILE) {
   const raw = readFileSync(lockfilePath, "utf8");
@@ -41,6 +60,9 @@ export function validateToolsLock(lock, label = DEFAULT_LOCKFILE) {
   if (!cargoDeny || typeof cargoDeny.version !== "string" || !cargoDeny.version.trim()) {
     throw new Error(`Missing cargoDeny.version in ${label}`);
   }
+  if (typeof cargoDeny.tag !== "string" || !cargoDeny.tag.trim()) {
+    throw new Error(`Missing cargoDeny.tag in ${label}`);
+  }
   if (!cargoDeny.targets || typeof cargoDeny.targets !== "object") {
     throw new Error(`Missing cargoDeny.targets in ${label}`);
   }
@@ -49,10 +71,13 @@ export function validateToolsLock(lock, label = DEFAULT_LOCKFILE) {
     if (!entry) {
       throw new Error(`Missing cargoDeny.targets.${requiredTarget} in ${label}`);
     }
+    if (!isSafeFilename(entry.asset)) {
+      throw new Error(`Invalid asset filename for cargoDeny.targets.${requiredTarget} in ${label}`);
+    }
     if (typeof entry.url !== "string" || !entry.url.startsWith("https://")) {
       throw new Error(`Invalid URL for cargoDeny.targets.${requiredTarget} in ${label}`);
     }
-    if (typeof entry.executable !== "string" || !entry.executable.trim()) {
+    if (!isSafeFilename(entry.executable)) {
       throw new Error(`Invalid executable for cargoDeny.targets.${requiredTarget} in ${label}`);
     }
     if (typeof entry.sha256 !== "string" || !SHA256_PATTERN.test(entry.sha256.toLowerCase())) {
@@ -61,12 +86,20 @@ export function validateToolsLock(lock, label = DEFAULT_LOCKFILE) {
   }
 
   const nightly = lock?.rustdocNightly;
-  if (
-    !nightly ||
-    typeof nightly.toolchain !== "string" ||
-    !NIGHTLY_TOOLCHAIN_PATTERN.test(nightly.toolchain)
-  ) {
+  const match =
+    typeof nightly?.toolchain === "string"
+      ? NIGHTLY_TOOLCHAIN_PATTERN.exec(nightly.toolchain)
+      : null;
+  if (!nightly || !match) {
     throw new Error(`Expected pinned nightly-YYYY-MM-DD rustdocNightly.toolchain in ${label}`);
+  }
+  if (typeof nightly.date !== "string" || !DATE_PATTERN.test(nightly.date)) {
+    throw new Error(`Expected YYYY-MM-DD rustdocNightly.date in ${label}`);
+  }
+  if (nightly.date !== match[1]) {
+    throw new Error(
+      `rustdocNightly.date (${nightly.date}) does not match rustdocNightly.toolchain (${nightly.toolchain}) in ${label}`,
+    );
   }
   if (typeof nightly.profile !== "string" || !nightly.profile.trim()) {
     throw new Error(`Missing rustdocNightly.profile in ${label}`);
@@ -103,20 +136,6 @@ export function verifySha256(buffer, expectedHex, label = "download") {
     throw new Error(`SHA-256 mismatch for ${label}: expected ${expected}, got ${actual}`);
   }
   return actual;
-}
-
-function defaultRun(command, args, options = {}) {
-  const result = spawnSync(command, args, {
-    encoding: "utf8",
-    stdio: ["ignore", "pipe", "pipe"],
-    ...options,
-  });
-  if (result.error) throw result.error;
-  if (result.status !== 0) {
-    const detail = [result.stderr, result.stdout].filter(Boolean).join("\n").trim();
-    throw new Error(`${command} ${args.join(" ")} failed (${result.status}): ${detail}`);
-  }
-  return result.stdout;
 }
 
 async function defaultDownload(url) {
@@ -180,12 +199,10 @@ export async function installCargoDeny({
   lock = loadToolsLock(),
   platform = process.platform,
   arch = process.arch,
-  binDir = process.env.QUALITY_TOOLS_BIN_DIR
-    ? resolve(process.env.QUALITY_TOOLS_BIN_DIR)
-    : DEFAULT_BIN_DIR,
+  binDir = resolveBinDir(),
   githubPath = process.env.GITHUB_PATH || null,
   download = defaultDownload,
-  run = defaultRun,
+  run = runCommand,
   tmpBase = tmpdir(),
 } = {}) {
   validateToolsLock(lock);
@@ -207,11 +224,11 @@ export async function installCargoDeny({
   }
 
   const archiveBytes = await download(target.url);
-  verifySha256(archiveBytes, target.sha256, target.asset || target.url);
+  verifySha256(archiveBytes, target.sha256, target.asset);
 
   const stageDir = mkdtempSync(join(tmpBase, "quality-cargo-deny-"));
   try {
-    const archivePath = join(stageDir, target.asset || "cargo-deny.tar.gz");
+    const archivePath = join(stageDir, basename(target.asset));
     const extractDir = join(stageDir, "extract");
     mkdirSync(extractDir, { recursive: true });
     writeFileSync(archivePath, archiveBytes);
@@ -267,7 +284,7 @@ export function isToolchainInstalled(toolchainListOutput, toolchain) {
 
 export function installNightlyToolchain({
   lock = loadToolsLock(),
-  run = defaultRun,
+  run = runCommand,
 } = {}) {
   validateToolsLock(lock);
   const { toolchain, profile } = lock.rustdocNightly;
@@ -284,12 +301,10 @@ export async function installTools({
   lock = loadToolsLock(),
   platform = process.platform,
   arch = process.arch,
-  binDir = process.env.QUALITY_TOOLS_BIN_DIR
-    ? resolve(process.env.QUALITY_TOOLS_BIN_DIR)
-    : DEFAULT_BIN_DIR,
+  binDir = resolveBinDir(),
   githubPath = process.env.GITHUB_PATH || null,
   download = defaultDownload,
-  run = defaultRun,
+  run = runCommand,
   tmpBase = tmpdir(),
 } = {}) {
   const normalized = new Set();
@@ -297,10 +312,8 @@ export async function installTools({
     if (tool === "all") {
       normalized.add("cargo-deny");
       normalized.add("nightly");
-    } else if (tool === "cargo-deny") {
-      normalized.add("cargo-deny");
-    } else if (tool === "nightly" || tool === "rustdoc-nightly" || tool === "parity") {
-      normalized.add("nightly");
+    } else if (tool === "cargo-deny" || tool === "nightly") {
+      normalized.add(tool);
     } else {
       throw new Error(`Unknown tool "${tool}" (expected: all, cargo-deny, nightly)`);
     }
@@ -329,9 +342,7 @@ export function parseCliArgs(argv) {
   const parsed = {
     tools: [],
     lockfilePath: DEFAULT_LOCKFILE,
-    binDir: process.env.QUALITY_TOOLS_BIN_DIR
-      ? resolve(process.env.QUALITY_TOOLS_BIN_DIR)
-      : DEFAULT_BIN_DIR,
+    binDir: resolveBinDir(),
     githubPath: process.env.GITHUB_PATH || null,
     platform: process.platform,
     arch: process.arch,
@@ -339,29 +350,19 @@ export function parseCliArgs(argv) {
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index];
     if (arg === "--lockfile") {
-      const value = argv[index + 1];
-      if (!value || value.startsWith("-")) throw new Error("Missing value for option --lockfile");
-      parsed.lockfilePath = resolve(value);
+      parsed.lockfilePath = resolve(requireOptionValue(argv, index, "--lockfile"));
       index += 1;
     } else if (arg === "--bin-dir") {
-      const value = argv[index + 1];
-      if (!value || value.startsWith("-")) throw new Error("Missing value for option --bin-dir");
-      parsed.binDir = resolve(value);
+      parsed.binDir = resolve(requireOptionValue(argv, index, "--bin-dir"));
       index += 1;
     } else if (arg === "--github-path") {
-      const value = argv[index + 1];
-      if (!value || value.startsWith("-")) throw new Error("Missing value for option --github-path");
-      parsed.githubPath = value;
+      parsed.githubPath = requireOptionValue(argv, index, "--github-path");
       index += 1;
     } else if (arg === "--platform") {
-      const value = argv[index + 1];
-      if (!value || value.startsWith("-")) throw new Error("Missing value for option --platform");
-      parsed.platform = value;
+      parsed.platform = requireOptionValue(argv, index, "--platform");
       index += 1;
     } else if (arg === "--arch") {
-      const value = argv[index + 1];
-      if (!value || value.startsWith("-")) throw new Error("Missing value for option --arch");
-      parsed.arch = value;
+      parsed.arch = requireOptionValue(argv, index, "--arch");
       index += 1;
     } else if (arg.startsWith("-")) {
       throw new Error(`Unknown option: ${arg}`);
@@ -395,7 +396,9 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     }
     if (results.nightly) {
       const state = results.nightly.reused ? "reused" : "installed";
-      console.log(`Rust toolchain ${results.nightly.toolchain} (${results.nightly.profile}) ${state}`);
+      console.log(
+        `Rust toolchain ${results.nightly.toolchain} (${results.nightly.profile}) ${state}`,
+      );
     }
   } catch (error) {
     console.error(error.message);

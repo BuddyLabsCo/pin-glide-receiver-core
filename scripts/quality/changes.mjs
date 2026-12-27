@@ -1,9 +1,9 @@
-import { spawnSync } from "node:child_process";
 import { appendFileSync } from "node:fs";
 import { resolve } from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { pathToFileURL } from "node:url";
+import { DEFAULT_ROOT, requireOptionValue, runCommand } from "./common.mjs";
 
-export const DEFAULT_ROOT = fileURLToPath(new URL("../../", import.meta.url));
+export { DEFAULT_ROOT };
 export const CATEGORIES = ["contracts", "advisories", "release"];
 
 const ZERO_SHA = /^0{40}$/;
@@ -74,22 +74,13 @@ export function classifyPaths(paths) {
 }
 
 export function formatClassification(classification) {
-  return CATEGORIES.map((key) => `${key}=${classification[key] ? "true" : "false"}`).join("\n") + "\n";
+  return (
+    CATEGORIES.map((key) => `${key}=${classification[key] ? "true" : "false"}`).join("\n") + "\n"
+  );
 }
 
 function defaultRunGit(args, cwd) {
-  const result = spawnSync("git", args, {
-    cwd,
-    encoding: "utf8",
-    maxBuffer: 64 * 1024 * 1024,
-    stdio: ["ignore", "pipe", "pipe"],
-  });
-  if (result.error) throw result.error;
-  if (result.status !== 0) {
-    const detail = [result.stderr, result.stdout].filter(Boolean).join("\n").trim();
-    throw new Error(`git ${args.join(" ")} failed (${result.status}): ${detail}`);
-  }
-  return result.stdout;
+  return runCommand("git", args, { cwd });
 }
 
 export function detectChanges({
@@ -132,20 +123,16 @@ export function parseCliArgs(argv) {
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index];
     if (arg === "--base") {
-      parsed.baseSha = argv[index + 1] ?? "";
+      parsed.baseSha = requireOptionValue(argv, index, "--base", { allowEmpty: true });
       index += 1;
     } else if (arg === "--head") {
-      parsed.headSha = argv[index + 1] ?? "";
+      parsed.headSha = requireOptionValue(argv, index, "--head", { allowEmpty: true });
       index += 1;
-    } else if (arg === "--root" || arg === "--cwd") {
-      const value = argv[index + 1];
-      if (!value) throw new Error(`Missing value for option ${arg}`);
-      parsed.cwd = resolve(value);
+    } else if (arg === "--root") {
+      parsed.cwd = resolve(requireOptionValue(argv, index, "--root"));
       index += 1;
     } else if (arg === "--github-output") {
-      const value = argv[index + 1];
-      if (!value) throw new Error("Missing value for option --github-output");
-      parsed.githubOutput = value;
+      parsed.githubOutput = requireOptionValue(argv, index, "--github-output");
       index += 1;
     } else if (arg.startsWith("-")) {
       throw new Error(`Unknown option: ${arg}`);
