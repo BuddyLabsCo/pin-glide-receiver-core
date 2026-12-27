@@ -2,7 +2,12 @@
 
 ## 0.1.0
 
-- Clean initial import of `receiver-core`, Service Contract crates (`pin-glide-http`, `pin-glide-wss`), and contract generation tooling from `BuddyLabsCo/pin-glide-windows@b6cf3e4c4ab827f8a47eaa583982906316267cb3`
-- Establish 4-member Cargo workspace (`receiver-core`, `receiver-core-ffi`, `pin-glide-http`, `pin-glide-wss`) on Rust `1.99.1` and edition `2024`
-- Migrate Service Contract generation, Receiver Core networking, and loopback TLS test fixtures to single-stack `reqwest` `rustls` with `rustls-platform-verifier`
-- Refactor Host capability boundaries (`SecretProtector`, lock-free `SessionStateProvider`, and `LatestOtp::order`) while preserving Rust-Host compatibility
+- fix: [issue-16] use toolchain llvm-nm --no-llvm-bc for macOS symbol hygiene (#17)
+- feat: [issue-8] wire PR-routed CI gate and clean-room release workflows (#14)
+- feat: [issue-7] add Apple Silicon FFI packager and Swift 6 smoke test (#13)
+- feat: [issue-6] enforce pinned quality tools, dependency boundaries, and bidirectional API parity (#12)
+- feat: [issue-5] implement release proposal automation, source bundle, and immutable publication (#11)
+- feat: [issue-4] expose production UniFFI 0.33.x facade and cross-FFI integration suite (#10)
+- feat: [issue-3] bootstrap 4-member workspace, rustls transport, and Host capability traits (#9)
+- docs: add initial repository architecture, glossary, and agent docs (#1)
+- chore: initialize pin-glide-receiver-core
