@@ -956,7 +956,8 @@ export function runSwiftSmokeTest({
     throw new Error(`Missing Swift 6 smoke test harness: ${resolvedSmokeSource}`);
   }
 
-  const workDir = mkdtempSync(join(tmpBase, "receiver-core-swift-smoke-"));
+  const resolvedTmpBase = resolve(tmpBase);
+  const workDir = mkdtempSync(join(resolvedTmpBase, "receiver-core-swift-smoke-"));
   try {
     const resolvedFfiPackageDir = stageSmokeFfiPackage({
       workDir,
@@ -1152,8 +1153,9 @@ export function buildApple({
   }
 
   const resolvedRootDir = resolve(rootDir);
+  const resolvedTmpBase = resolve(tmpBase);
   const version = readWorkspaceVersion(resolvedRootDir);
-  const stageDir = mkdtempSync(join(tmpBase, `receiver-core-apple-${mode}-`));
+  const stageDir = mkdtempSync(join(resolvedTmpBase, `receiver-core-apple-${mode}-`));
 
   try {
     const staticlibPath = buildStaticlib({ rootDir: resolvedRootDir, profile: mode, run, env });
@@ -1190,7 +1192,7 @@ export function buildApple({
         githubOutput,
         run,
         env,
-        tmpBase,
+        tmpBase: resolvedTmpBase,
       });
       return {
         mode,
@@ -1214,7 +1216,7 @@ export function buildApple({
       smokeTest,
       run,
       env,
-      tmpBase,
+      tmpBase: resolvedTmpBase,
     });
     return {
       mode,

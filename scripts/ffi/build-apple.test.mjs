@@ -472,16 +472,36 @@ test("createDeterministicTarGz sorts multi-file entries deterministically, match
     assert.equal(entries[1].mtime, 0);
     assert.equal(entries[1].content.toString("utf8"), CLEAN_SWIFT_BINDINGS);
 
-    // Independent verification via host `tar -tzvf` when available.
-    const tarCheck = spawnSync("tar", ["-tzvf", a.path], {
+    // Independent verification via host `tar` (GNU tar on Linux, bsdtar on macOS/Windows) when installed.
+    const tarList = spawnSync("tar", ["-tzf", a.path], {
       encoding: "utf8",
       env: { ...process.env, LC_ALL: "C", TZ: "UTC" },
     });
-    if (!tarCheck.error && tarCheck.status === 0) {
-      const lines = tarCheck.stdout.trim().split(/\r?\n/);
+    if (tarList.error?.code !== "ENOENT") {
+      assert.equal(tarList.error, undefined);
+      assert.equal(tarList.status, 0, tarList.stderr);
+      assert.deepEqual(tarList.stdout.trim().split(/\r?\n/), [
+        "Aux.swift",
+        "ReceiverCoreFFI.swift",
+      ]);
+
+      const tarVerbose = spawnSync("tar", ["-tzvf", a.path], {
+        encoding: "utf8",
+        env: { ...process.env, LC_ALL: "C", TZ: "UTC" },
+      });
+      assert.equal(tarVerbose.error, undefined);
+      assert.equal(tarVerbose.status, 0, tarVerbose.stderr);
+      const verboseOutput = (tarVerbose.stdout || tarVerbose.stderr).trim();
+      const lines = verboseOutput.split(/\r?\n/);
       assert.equal(lines.length, 2);
-      assert.match(lines[0], /^-rw-r--r--.*0\/0.*1970-01-01.*Aux\.swift$/);
-      assert.match(lines[1], /^-rw-r--r--.*0\/0.*1970-01-01.*ReceiverCoreFFI\.swift$/);
+      assert.match(
+        lines[0],
+        /^-rw-r--r--.*(?:0\/0|\b0\s+0\b).*(?:1970-01-01|Jan\s+1\s+1970).*Aux\.swift$/,
+      );
+      assert.match(
+        lines[1],
+        /^-rw-r--r--.*(?:0\/0|\b0\s+0\b).*(?:1970-01-01|Jan\s+1\s+1970).*ReceiverCoreFFI\.swift$/,
+      );
     }
 
     // Error paths on createDeterministicTarGz.
@@ -516,16 +536,36 @@ test("createDeterministicTarGz sorts multi-file entries deterministically, match
         }),
       /Missing file for deterministic archive/,
     );
-    symlinkSync(join(dir1, "Aux.swift"), join(dir1, "link.swift"));
+    mkdirSync(join(dir1, "subdir.swift"));
     assert.throws(
       () =>
         createDeterministicTarGz({
           rootDir: dir1,
-          files: ["link.swift"],
-          outputPath: join(outDir, "link.tar.gz"),
+          files: ["subdir.swift"],
+          outputPath: join(outDir, "dir.tar.gz"),
         }),
       /must be a regular file/,
     );
+    let createdSymlink = false;
+    try {
+      symlinkSync(join(dir1, "Aux.swift"), join(dir1, "link.swift"));
+      createdSymlink = true;
+    } catch (error) {
+      if (!(process.platform === "win32" && (error?.code === "EPERM" || error?.code === "EACCES"))) {
+        throw error;
+      }
+    }
+    if (createdSymlink) {
+      assert.throws(
+        () =>
+          createDeterministicTarGz({
+            rootDir: dir1,
+            files: ["link.swift"],
+            outputPath: join(outDir, "link.tar.gz"),
+          }),
+        /must be a regular file/,
+      );
+    }
 
     // Error paths on inspectTarGzEntries.
     const badChecksum = join(outDir, "bad-checksum.tar.gz");
@@ -804,16 +844,19 @@ test("standalone runSwiftSmokeTest supports both --package-dir and raw --xcframe
     writeFileSync(rawSwift, CLEAN_SWIFT_BINDINGS);
 
     const stub2 = createAppleStubRunner(rootDir);
+    const relTmpBase = relative(process.cwd(), tmpBase) || ".";
     const res2 = runSwiftSmokeTest({
       rootDir,
       xcframeworkPath: rawXcf,
       swiftBindingsPath: rawSwift,
       run: stub2.run,
-      tmpBase,
+      tmpBase: relTmpBase,
     });
     assert.equal(res2.triple, "arm64-apple-macos14.0");
     assert.equal(stub2.observations.smokeFfiSwift, CLEAN_SWIFT_BINDINGS);
     assert.equal(stub2.calls.some((c) => c.command === "unzip"), false);
+    const depPathMatch = /\.package\(path: "([^"]+)"\)/.exec(stub2.observations.smokeConsumerManifest);
+    assert.ok(depPathMatch && isAbsolute(depPathMatch[1]));
     assert.deepEqual(readdirSync(tmpBase), []);
   } finally {
     rmSync(rootDir, { recursive: true, force: true });

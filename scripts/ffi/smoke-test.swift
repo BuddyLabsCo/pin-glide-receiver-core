@@ -393,8 +393,8 @@ do {
     try runSmokeTest()
     print("ReceiverCoreFFI Swift 6 behavioral smoke test passed.")
 } catch {
-    FileHandle.standardError.write(
-        Data("ReceiverCoreFFI Swift 6 smoke test failed: \(error)\n".utf8)
+    try? FileHandle.standardError.write(
+        contentsOf: Data("ReceiverCoreFFI Swift 6 smoke test failed: \(error)\n".utf8)
     )
     exit(1)
 }
