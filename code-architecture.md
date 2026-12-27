@@ -4,6 +4,8 @@ This document defines the module boundaries, FFI and TLS contracts, persistent f
 
 Authoritative decisions originate from the cross-track design map in [`BuddyLabsCo/pin-glide-windows#143`][map] ([research #144][research], [FFI and release contract #145][contract], [repository architecture and CI/release pipeline #146][repo-arch]).
 
+Initial clean import provenance: `BuddyLabsCo/pin-glide-windows@b6cf3e4c4ab827f8a47eaa583982906316267cb3`.
+
 ## 1. Runtime shape and cross-platform host contract
 
 One `Core` instance runs per host process and owns its private multi-threaded Tokio runtime, background pairing and reception workers, and typed event queue. The host owns UI rendering, OS events, local storage directory paths, secret protection primitives, and clipboard operations.

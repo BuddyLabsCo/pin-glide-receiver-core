@@ -1,0 +1,16 @@
+[package]
+name = "receiver-core-ffi"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[lib]
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+receiver-core = { workspace = true }
+uniffi = "0.33"
+
+[lints]
+workspace = true
